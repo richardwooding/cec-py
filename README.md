@@ -15,7 +15,7 @@ the same scope and behaviour.
 
 ```sh
 pip install cec-playback   # once published to PyPI; until then:
-pip install "cec-playback @ git+https://github.com/richardwooding/cec-py@v0.1.0"
+pip install "cec-playback @ git+https://github.com/richardwooding/cec-py@v0.1.1"
 ```
 
 ## What it does
@@ -59,7 +59,7 @@ events = queue.Queue()
 stop = threading.Event()
 
 with Adapter("/dev/cec0", "Living room") as ad:
-    dev = Device(ad, osd_name="Living room", wake_tv=True, on_event=events.put)
+    dev = Device(ad, wake_tv=True, on_event=events.put)
     threading.Thread(target=dev.run, args=(stop,), daemon=True).start()
 
     while True:
@@ -70,13 +70,20 @@ with Adapter("/dev/cec0", "Living room") as ad:
             print("the TV went to standby")
 ```
 
+The name passed to `Adapter` (at most 14 bytes, default `Linux`) is the name
+the TV shows: the kernel answers the TV's `<Give OSD Name>` with it, and the
+`Device` takes it from the adapter's `osd_name`, so you give it once.
+`Device(osd_name=...)` is for your own `Transport`s; if you set it to
+something else with an `Adapter`, the adapter's name still wins and a
+warning is logged.
+
 With asyncio, `Device.events()` runs the device on a worker thread and
 yields its events; leaving the loop stops the worker:
 
 ```python
 async def main() -> None:
     with Adapter("/dev/cec0", "Living room") as ad:
-        dev = Device(ad, osd_name="Living room")
+        dev = Device(ad)
         async for ev in dev.events():
             if ev.kind is EventKind.KEY and ev.pressed:
                 print("pressed", ev.key)
@@ -96,15 +103,15 @@ scp -r . pi.local:cec-py && ssh pi.local 'cd cec-py && uv run examples/remote.py
 
 | Name | What it is |
 | --- | --- |
-| `Adapter(path="/dev/cec0", osd_name="Linux")` | The Linux transport. Context manager; `close()` (safe from another thread: it wakes a blocked `receive()`), `fileno()`. Keeps the logical address an identical earlier configuration claimed. Raises `UnsupportedPlatformError` off Linux. |
-| `Device(transport, *, osd_name, wake_tv, on_event, logger)` | The playback-device state machine. |
+| `Adapter(path="/dev/cec0", osd_name="Linux")` | The Linux transport. `osd_name` is the name the TV shows (an empty name claims `Linux`); `Adapter.osd_name` is the name claimed, after truncation. Context manager; `close()` (safe from another thread: it wakes a blocked `receive()`), `fileno()`. Keeps the logical address an identical earlier configuration claimed. Raises `UnsupportedPlatformError` off Linux. |
+| `Device(transport, *, osd_name=None, wake_tv, on_event, logger)` | The playback-device state machine. Takes its OSD name from the transport's `osd_name` attribute if it has one, else `osd_name`, else `Linux`. |
 | `Device.run(stop=None, *, poll_interval=0.25)` | Blocking loop until the `threading.Event` is set. |
 | `Device.events()` | Async iterator of events (runs `run()` on a worker thread). |
 | `Device.one_touch_play()`, `Device.standby_tv()` | Wake and switch the TV to this input; put the TV to standby. |
 | `Device.active`, `Device.state`, `Device.osd_name` | Active-source flag, last address state, effective OSD name. |
 | `Device.handle(msg_or_state)` | Feed one received `Msg` or `State` (what `run()` does; useful in tests). |
 | `Event(kind, key=None, pressed=False)` | Frozen dataclass; `EventKind` is a `str` enum (`"key"`, `"standby"`…). |
-| `Transport` | `typing.Protocol`: `receive(timeout) -> Msg \| State \| None`, `transmit(msg)`, `state()`, `close()`. |
+| `Transport` | `typing.Protocol`: `receive(timeout) -> Msg \| State \| None`, `transmit(msg)`, `state()`, `close()`. Optionally an `osd_name: str` attribute: the name the adapter answers `<Give OSD Name>` with. |
 | `Msg`, `Opcode`, `LogicalAddr`, `PhysAddr`, `Key` | Frames and the enums used in them. |
 
 Logging goes to the `cec_playback` logger (adapter state at INFO, dropped

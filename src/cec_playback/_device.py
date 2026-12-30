@@ -10,7 +10,7 @@ from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
 from typing import Protocol
 
-from ._abi import truncate_osd_name
+from ._abi import DEFAULT_OSD_NAME, truncate_osd_name
 from ._keys import Key
 from ._msg import (
     INVALID_PHYS_ADDR,
@@ -42,7 +42,15 @@ class State:
 
 
 class Transport(Protocol):
-    """A configured CEC adapter. :class:`~cec_playback.Adapter` is the Linux one."""
+    """A configured CEC adapter. :class:`~cec_playback.Adapter` is the Linux one.
+
+    A transport whose adapter answers <Give OSD Name> itself, as the kernel
+    does for an :class:`~cec_playback.Adapter`, should also have an
+    ``osd_name`` attribute (a ``str``) with the name it answers with.
+    :class:`Device` then uses that name, so it is given in one place. It is
+    optional, and not part of this Protocol, so existing transports still
+    type-check.
+    """
 
     def receive(self, timeout: float | None) -> Msg | State | None:
         """Wait up to ``timeout`` seconds (forever if None) for a message or a state change.
@@ -108,7 +116,13 @@ class Device:
     is dropped for that handler, like the Go library's full channel.
 
     ``osd_name`` is the name the TV shows for the device: at most 14 bytes
-    (UTF-8), longer names are cut. ``wake_tv`` powers the TV on and switches it
+    (UTF-8), longer names are cut. Leave it out with an
+    :class:`~cec_playback.Adapter`: the kernel answers the TV with the name
+    the adapter claimed, and the device takes that name from the transport's
+    ``osd_name`` attribute. If both are set and differ, the transport's name
+    wins, since it is the one the TV sees, and a warning is logged. With a
+    transport that has no name of its own, the device answers
+    <Give OSD Name> with ``osd_name``. Default ``"Linux"``. ``wake_tv`` powers the TV on and switches it
     to this input whenever a sink is connected (One Touch Play).
     """
 
@@ -116,15 +130,15 @@ class Device:
         self,
         transport: Transport,
         *,
-        osd_name: str = "Linux",
+        osd_name: str | None = None,
         wake_tv: bool = False,
         on_event: EventHandler | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._t = transport
-        self._osd_name = truncate_osd_name(osd_name or "Linux")
         self._wake_tv = wake_tv
         self._log = logger or _log
+        self._osd_name = _resolve_osd_name(transport, osd_name, self._log)
         self._handlers: list[EventHandler] = [on_event] if on_event is not None else []
 
         self._lock = threading.Lock()
@@ -138,7 +152,7 @@ class Device:
 
     @property
     def osd_name(self) -> str:
-        """The OSD name sent to the TV, after truncation."""
+        """The name the TV shows for this device, after truncation."""
         return self._osd_name.decode(errors="ignore")
 
     @property
@@ -348,6 +362,20 @@ class Device:
 
         elif not m.broadcast and m.destination == me:
             self._send(Msg.new(me, m.initiator, Opcode.FEATURE_ABORT, op, AbortReason.UNRECOGNIZED))
+
+
+def _resolve_osd_name(transport: object, opt: str | None, log: logging.Logger) -> bytes:
+    """The transport's OSD name if it has one (that is what the TV sees), else ``opt``, else the default."""
+    want = truncate_osd_name(opt or "")
+    own_attr = getattr(transport, "osd_name", None)
+    own = truncate_osd_name(own_attr) if isinstance(own_attr, str) else b""
+    if own and want and own != want:
+        log.warning(
+            "cec: Device osd_name %r differs from the adapter's OSD name %r; the TV sees the adapter's",
+            want.decode(),
+            own.decode(),
+        )
+    return own or want or DEFAULT_OSD_NAME.encode()
 
 
 _IGNORED = frozenset(

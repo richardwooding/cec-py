@@ -139,6 +139,10 @@ def playback_log_addrs(osd_name: bytes) -> bytearray:
     )
 
 
+DEFAULT_OSD_NAME = "Linux"
+"""The OSD name used when none is given."""
+
+
 def truncate_osd_name(name: str) -> bytes:
     """``name`` as UTF-8, cut to at most OSD_NAME_MAX bytes on a character boundary."""
     b = name.encode()

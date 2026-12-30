@@ -44,7 +44,7 @@ def main() -> int:
             events.put(None)  # wake the main loop
 
     with adapter:
-        device = Device(adapter, osd_name=args.name, wake_tv=args.wake, on_event=events.put)
+        device = Device(adapter, wake_tv=args.wake, on_event=events.put)
         worker = threading.Thread(target=run, name="cec", daemon=True)
         worker.start()
         print("Press keys on the TV remote (Ctrl-C to stop).")

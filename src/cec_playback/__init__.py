@@ -20,7 +20,7 @@ replacement: no recording, tuner or audio-system support, and no bus scanning.
             print("pressed", ev.key)
 
     with Adapter("/dev/cec0", "Living room") as ad:
-        dev = Device(ad, osd_name="Living room", wake_tv=True, on_event=on_event)
+        dev = Device(ad, wake_tv=True, on_event=on_event)  # the OSD name comes from the adapter
         dev.run(threading.Event())  # blocks; set the event from another thread to stop
 
 On other platforms :class:`Adapter` raises :class:`UnsupportedPlatformError`;
@@ -67,4 +67,4 @@ __all__ = [
     "UnsupportedPlatformError",
 ]
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
