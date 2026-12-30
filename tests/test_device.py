@@ -1,0 +1,304 @@
+"""Port of device_test.go, plus coverage of the Python-only run loop and asyncio wrapper."""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+
+import pytest
+
+from cec_playback import (
+    INVALID_PHYS_ADDR,
+    CECError,
+    Device,
+    Event,
+    EventKind,
+    Key,
+    LogicalAddr,
+    MessageError,
+    Msg,
+    Opcode,
+    PhysAddr,
+    State,
+)
+
+from .conftest import CONNECTED, FakeTransport, Recorder, frame, make_device
+
+Fixture = tuple[Device, FakeTransport, Recorder]
+
+
+def test_encode_decode_round_trip() -> None:
+    m = Msg.new(LogicalAddr.PLAYBACK_1, LogicalAddr.BROADCAST, Opcode.ACTIVE_SOURCE, 0x10, 0x00)
+    b = m.encode()
+    assert b == bytes([0x4F, 0x82, 0x10, 0x00])
+    assert Msg.decode(b) == m
+    with pytest.raises(MessageError):
+        Msg.decode(bytes(17))
+    with pytest.raises(MessageError):
+        Msg.decode(b"")
+    assert Msg.decode(bytes([0x04])).opcode is None, "single byte frame is a poll"
+
+
+def test_encode_errors() -> None:
+    with pytest.raises(MessageError):
+        Msg(16, 0, Opcode.STANDBY).encode()
+    with pytest.raises(MessageError):
+        Msg(4, 0, None, b"\x01").encode()
+    with pytest.raises(MessageError):
+        Msg(4, 0, Opcode.SET_OSD_NAME, bytes(15)).encode()
+    assert len(Msg(4, 0, Opcode.SET_OSD_NAME, bytes(14)).encode()) == 16
+
+
+def test_msg_str() -> None:
+    assert str(Msg.decode(bytes([0x04]))) == "0->4 poll"
+    assert str(Msg.new(4, 15, Opcode.ACTIVE_SOURCE, 0x10, 0x00)) == "4->F op=82 10 00"
+    assert str(Msg.new(4, 0, Opcode.STANDBY)) == "4->0 op=36"
+
+
+def test_phys_addr_str() -> None:
+    assert str(PhysAddr(0x1200)) == "1.2.0.0"
+    assert PhysAddr.parse("1.2.0.0") == 0x1200
+    assert str(INVALID_PHYS_ADDR) == "15.15.15.15"
+    with pytest.raises(ValueError, match="invalid"):
+        PhysAddr.parse("1.2.0")
+    with pytest.raises(ValueError, match="range"):
+        PhysAddr(0x10000)
+
+
+def test_key_press_release(device: Fixture) -> None:
+    d, _, rec = device
+    rec.drain()
+    d.handle(frame(0x04, Opcode.USER_CONTROL_PRESSED, 0x01))  # Up
+    d.handle(frame(0x04, Opcode.USER_CONTROL_RELEASED))
+    assert rec.drain() == [
+        Event(EventKind.KEY, Key.UP, pressed=True),
+        Event(EventKind.KEY, Key.UP, pressed=False),
+    ]
+
+
+def test_release_without_press_is_ignored(device: Fixture) -> None:
+    d, _, rec = device
+    rec.drain()
+    d.handle(frame(0x04, Opcode.USER_CONTROL_RELEASED))
+    d.handle(frame(0x04, Opcode.USER_CONTROL_PRESSED))  # no operand
+    assert rec.drain() == []
+
+
+def test_key_change_without_release_releases_previous(device: Fixture) -> None:
+    d, _, rec = device
+    rec.drain()
+    d.handle(frame(0x04, Opcode.USER_CONTROL_PRESSED, 0x03))  # Left
+    d.handle(frame(0x04, Opcode.USER_CONTROL_PRESSED, 0x00))  # Select
+    assert rec.drain() == [
+        Event(EventKind.KEY, Key.LEFT, pressed=True),
+        Event(EventKind.KEY, Key.LEFT, pressed=False),
+        Event(EventKind.KEY, Key.SELECT, pressed=True),
+    ]
+
+
+def test_replies_to_queries() -> None:
+    d, ft, _ = make_device(osd_name="Living room")
+    ft.take()
+    d.handle(frame(0x04, Opcode.GIVE_OSD_NAME))
+    d.handle(frame(0x04, Opcode.GIVE_DEVICE_POWER_STATUS))
+    d.handle(frame(0x04, Opcode.MENU_REQUEST, 0x02))
+    sent = ft.take()
+    assert len(sent) == 3
+    assert sent[0] == Msg(LogicalAddr.PLAYBACK_1, LogicalAddr.TV, Opcode.SET_OSD_NAME, b"Living room")
+    assert sent[1].opcode == Opcode.REPORT_POWER_STATUS
+    assert sent[1].operands == b"\x00"
+    assert sent[2].opcode == Opcode.MENU_STATUS
+    assert sent[2].operands == b"\x00"
+
+
+def test_osd_name_defaults_and_truncation() -> None:
+    assert Device(FakeTransport(CONNECTED)).osd_name == "Linux"
+    assert Device(FakeTransport(CONNECTED), osd_name="").osd_name == "Linux"
+    long = Device(FakeTransport(CONNECTED), osd_name="A very long device name")
+    assert long.osd_name == "A very long de"
+
+
+def test_set_stream_path_makes_us_active(device: Fixture) -> None:
+    d, ft, rec = device
+    rec.drain()
+    ft.take()
+    d.handle(frame(0x0F, Opcode.SET_STREAM_PATH, 0x10, 0x00))
+    assert d.active
+    sent = ft.take()
+    assert len(sent) == 1
+    assert sent[0].opcode == Opcode.ACTIVE_SOURCE
+    assert sent[0].broadcast
+    # Another source takes over.
+    d.handle(frame(0x8F, Opcode.ACTIVE_SOURCE, 0x20, 0x00))
+    assert not d.active
+    assert [e.kind for e in rec.drain()] == [EventKind.ACTIVE_SOURCE, EventKind.INACTIVE_SOURCE]
+
+
+def test_set_stream_path_to_another_input_is_ignored(device: Fixture) -> None:
+    d, ft, rec = device
+    rec.drain()
+    ft.take()
+    d.handle(frame(0x0F, Opcode.SET_STREAM_PATH, 0x20, 0x00))
+    assert not d.active
+    assert ft.take() == []
+    assert rec.drain() == []
+
+
+def test_routing_and_request_active_source(device: Fixture) -> None:
+    d, ft, rec = device
+    rec.drain()
+    ft.take()
+    d.handle(frame(0x0F, Opcode.REQUEST_ACTIVE_SOURCE))
+    assert ft.take() == [], "inactive devices stay quiet"
+    d.handle(frame(0x0F, Opcode.ROUTING_CHANGE, 0x20, 0x00, 0x10, 0x00))
+    assert d.active
+    d.handle(frame(0x0F, Opcode.REQUEST_ACTIVE_SOURCE))
+    assert ft.take() == [Msg.new(4, 15, Opcode.ACTIVE_SOURCE, 0x10, 0x00)]
+    d.handle(frame(0x0F, Opcode.ROUTING_INFORMATION, 0x30, 0x00))
+    assert not d.active
+    assert [e.kind for e in rec.drain()] == [EventKind.ACTIVE_SOURCE, EventKind.INACTIVE_SOURCE]
+
+
+def test_standby_event(device: Fixture) -> None:
+    d, _, rec = device
+    rec.drain()
+    d.handle(frame(0x0F, Opcode.STANDBY))
+    assert rec.drain() == [Event(EventKind.STANDBY)]
+
+
+def test_unknown_directed_opcode_is_aborted(device: Fixture) -> None:
+    d, ft, _ = device
+    ft.take()
+    d.handle(frame(0x04, 0x33))  # Clear Analogue Timer: not supported
+    sent = ft.take()
+    assert len(sent) == 1
+    assert sent[0].opcode == Opcode.FEATURE_ABORT
+    assert sent[0].operands == bytes([0x33, 0x00])
+    d.handle(frame(0x0F, 0x33))  # broadcast: never abort
+    assert ft.take() == []
+    d.handle(frame(0x08, 0x33))  # someone else's: never abort
+    assert ft.take() == []
+    d.handle(frame(0x04, Opcode.GET_CEC_VERSION))  # answered by the kernel
+    assert ft.take() == []
+
+
+def test_wake_tv_on_connect() -> None:
+    ft = FakeTransport(State(INVALID_PHYS_ADDR, LogicalAddr.UNREGISTERED))
+    rec = Recorder()
+    d = Device(ft, wake_tv=True, on_event=rec)
+    d.handle(ft.state())
+    assert ft.take() == [], "sent while disconnected"
+    d.handle(CONNECTED)
+    sent = ft.take()
+    assert [m.opcode for m in sent] == [Opcode.IMAGE_VIEW_ON, Opcode.ACTIVE_SOURCE]
+    assert sent[1] == Msg.new(4, 15, Opcode.ACTIVE_SOURCE, 0x10, 0x00)
+    assert [e.kind for e in rec.drain()] == [EventKind.CONNECTED, EventKind.ACTIVE_SOURCE]
+    d.handle(State())
+    assert rec.drain() == [Event(EventKind.DISCONNECTED)]
+
+
+def test_standby_tv(device: Fixture) -> None:
+    d, ft, _ = device
+    ft.take()
+    d.standby_tv()
+    assert ft.take() == [Msg.new(4, 0, Opcode.STANDBY)]
+
+
+def test_transmit_and_handler_errors_do_not_stop_the_device(device: Fixture) -> None:
+    d, ft, rec = device
+
+    def boom(_: Event) -> None:
+        raise RuntimeError("handler failed")
+
+    def fail(_: Msg) -> None:
+        raise OSError("bus error")
+
+    d._handlers.insert(0, boom)
+    ft.transmit = fail  # type: ignore[method-assign,assignment]
+    rec.drain()
+    d.handle(frame(0x0F, Opcode.STANDBY))
+    d.handle(frame(0x04, Opcode.GIVE_OSD_NAME))
+    assert rec.drain() == [Event(EventKind.STANDBY)]
+
+
+def test_state_accepts_plain_ints() -> None:
+    s = State(0x1000, 4)  # type: ignore[arg-type]
+    assert s == CONNECTED
+    assert isinstance(s.phys, PhysAddr)
+    assert s.logical is LogicalAddr.PLAYBACK_1
+
+
+def test_run_processes_until_stopped() -> None:
+    ft = FakeTransport(CONNECTED, [frame(0x04, Opcode.USER_CONTROL_PRESSED, 0x44)])
+    rec = Recorder()
+    d = Device(ft, on_event=rec)
+    stop = threading.Event()
+    t = threading.Thread(target=d.run, args=(stop,), kwargs={"poll_interval": 0.01})
+    t.start()
+    ft.incoming.put(frame(0x04, Opcode.USER_CONTROL_RELEASED))
+    ft.incoming.put(State())
+    for _ in range(200):
+        if len(rec.events) >= 4:
+            break
+        threading.Event().wait(0.01)
+    stop.set()
+    t.join(timeout=2)
+    assert not t.is_alive()
+    assert rec.events == [
+        Event(EventKind.CONNECTED),
+        Event(EventKind.KEY, Key.PLAY, pressed=True),
+        Event(EventKind.KEY, Key.PLAY, pressed=False),
+        Event(EventKind.DISCONNECTED),
+    ]
+
+
+def test_run_propagates_transport_errors() -> None:
+    ft = FakeTransport(CONNECTED, [CECError("cec: device error")])
+    with pytest.raises(CECError, match="device error"):
+        Device(ft).run(threading.Event(), poll_interval=0.01)
+
+
+def test_run_swallows_errors_after_stop() -> None:
+    stop = threading.Event()
+
+    class Closing(FakeTransport):
+        def receive(self, timeout: float | None) -> Msg | State | None:
+            stop.set()
+            raise CECError("cec: device error")
+
+    Device(Closing(CONNECTED)).run(stop)
+
+
+def test_async_events() -> None:
+    ft = FakeTransport(
+        CONNECTED,
+        [frame(0x04, Opcode.USER_CONTROL_PRESSED, 0x09), frame(0x04, Opcode.USER_CONTROL_RELEASED)],
+    )
+    d = Device(ft)
+
+    async def collect() -> list[Event]:
+        got: list[Event] = []
+        async for ev in d.events():
+            got.append(ev)
+            if len(got) == 3:
+                break
+        return got
+
+    got = asyncio.run(asyncio.wait_for(collect(), timeout=5))
+    assert got == [
+        Event(EventKind.CONNECTED),
+        Event(EventKind.KEY, Key.ROOT_MENU, pressed=True),
+        Event(EventKind.KEY, Key.ROOT_MENU, pressed=False),
+    ]
+    assert d._handlers == [], "the iterator unsubscribes when it ends"
+
+
+def test_async_events_reraises_transport_errors() -> None:
+    d = Device(FakeTransport(CONNECTED, [CECError("cec: device error")]))
+
+    async def consume() -> None:
+        async for _ in d.events():
+            pass
+
+    with pytest.raises(CECError, match="device error"):
+        asyncio.run(asyncio.wait_for(consume(), timeout=5))

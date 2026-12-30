@@ -1,0 +1,39 @@
+name: publish
+# Builds the sdist and wheel on every published GitHub release and uploads
+# them to PyPI with Trusted Publishing (no token). Upload is skipped until
+# the repository variable PYPI_PUBLISH is set to "true", which you do after
+# registering this workflow as a (pending) trusted publisher for the
+# cec-playback project on PyPI.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+      - name: Check the tag matches pyproject.toml
+        if: github.event_name == 'release'
+        run: |
+          version=$(uv version --short)
+          test "${GITHUB_REF_NAME#v}" = "$version" || { echo "tag $GITHUB_REF_NAME != pyproject $version"; exit 1; }
+      - run: uv build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+  pypi:
+    needs: build
+    if: vars.PYPI_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

@@ -1,0 +1,196 @@
+# cec_playback
+
+[![CI](https://github.com/richardwooding/cec-py/actions/workflows/ci.yml/badge.svg)](https://github.com/richardwooding/cec-py/actions/workflows/ci.yml)
+[![vivid](https://github.com/richardwooding/cec-py/actions/workflows/vivid.yml/badge.svg)](https://github.com/richardwooding/cec-py/actions/workflows/vivid.yml)
+
+A small HDMI-CEC playback device for Linux, in pure Python: no libcec, no
+compiled extensions and no runtime dependencies. It drives the kernel's CEC
+framework (`/dev/cecN`) with ioctls, so it works with any adapter that has a
+kernel driver: the Raspberry Pi's HDMI ports, other single-board computers,
+and Pulse-Eight USB adapters (`pulse8-cec`).
+
+A Python port of the Go library
+[github.com/richardwooding/cec](https://github.com/richardwooding/cec), with
+the same scope and behaviour.
+
+```sh
+pip install cec-playback   # once published to PyPI; until then:
+pip install "cec-playback @ git+https://github.com/richardwooding/cec-py@v0.1.0"
+```
+
+## What it does
+
+A `Device` claims a playback logical address and handles what a media
+player needs:
+
+- **Remote keys:** the TV forwards its remote's buttons; you get a press and
+  a release event for each, as a `Key` (`Key.SELECT`, `Key.UP`,
+  `Key.ROOT_MENU`, `Key.BACK`, `Key.PLAY`…). Codes the enum does not name
+  still arrive, as `Key(0xee)`.
+- **One Touch Play:** wake the TV and switch it to your input, on demand
+  (`one_touch_play()`) or automatically when the TV is connected
+  (`wake_tv=True`).
+- **Standby:** put the TV to sleep (`standby_tv()`), and get
+  `EventKind.STANDBY` when the TV goes to standby.
+- **Active source:** `EventKind.ACTIVE_SOURCE` / `EventKind.INACTIVE_SOURCE`
+  when the TV switches to or away from your input; `device.active` reports
+  the current state.
+- **Connection:** `EventKind.CONNECTED` / `EventKind.DISCONNECTED` as the
+  HDMI link comes and goes (the TV is turned off and on, the cable is
+  replugged).
+- Answers the TV's queries: OSD name (the name the TV shows for your
+  device), power status and menu status, and feature-aborts the rest.
+
+It isn't a full libcec replacement: no recording devices, tuners, audio
+systems or bus scanning.
+
+## Example
+
+`Device.run()` blocks, so run it on a thread of its own. Events go to the
+`on_event` callback, on that thread:
+
+```python
+import queue
+import threading
+
+from cec_playback import Adapter, Device, EventKind
+
+events = queue.Queue()
+stop = threading.Event()
+
+with Adapter("/dev/cec0", "Living room") as ad:
+    dev = Device(ad, osd_name="Living room", wake_tv=True, on_event=events.put)
+    threading.Thread(target=dev.run, args=(stop,), daemon=True).start()
+
+    while True:
+        ev = events.get()
+        if ev.kind is EventKind.KEY and ev.pressed:
+            print("pressed", ev.key)
+        elif ev.kind is EventKind.STANDBY:
+            print("the TV went to standby")
+```
+
+With asyncio, `Device.events()` runs the device on a worker thread and
+yields its events; leaving the loop stops the worker:
+
+```python
+async def main() -> None:
+    with Adapter("/dev/cec0", "Living room") as ad:
+        dev = Device(ad, osd_name="Living room")
+        async for ev in dev.events():
+            if ev.kind is EventKind.KEY and ev.pressed:
+                print("pressed", ev.key)
+```
+
+(Use `contextlib.aclosing(dev.events())` if you `break` out of the loop and
+want the worker stopped immediately rather than when the generator is
+garbage-collected.)
+
+[`examples/remote.py`](examples/remote.py) prints the keys you press:
+
+```sh
+scp -r . pi.local:cec-py && ssh pi.local 'cd cec-py && uv run examples/remote.py --wake'
+```
+
+## API
+
+| Name | What it is |
+| --- | --- |
+| `Adapter(path="/dev/cec0", osd_name="Linux")` | The Linux transport. Context manager; `close()` (safe from another thread: it wakes a blocked `receive()`), `fileno()`. Keeps the logical address an identical earlier configuration claimed. Raises `UnsupportedPlatformError` off Linux. |
+| `Device(transport, *, osd_name, wake_tv, on_event, logger)` | The playback-device state machine. |
+| `Device.run(stop=None, *, poll_interval=0.25)` | Blocking loop until the `threading.Event` is set. |
+| `Device.events()` | Async iterator of events (runs `run()` on a worker thread). |
+| `Device.one_touch_play()`, `Device.standby_tv()` | Wake and switch the TV to this input; put the TV to standby. |
+| `Device.active`, `Device.state`, `Device.osd_name` | Active-source flag, last address state, effective OSD name. |
+| `Device.handle(msg_or_state)` | Feed one received `Msg` or `State` (what `run()` does; useful in tests). |
+| `Event(kind, key=None, pressed=False)` | Frozen dataclass; `EventKind` is a `str` enum (`"key"`, `"standby"`…). |
+| `Transport` | `typing.Protocol`: `receive(timeout) -> Msg \| State \| None`, `transmit(msg)`, `state()`, `close()`. |
+| `Msg`, `Opcode`, `LogicalAddr`, `PhysAddr`, `Key` | Frames and the enums used in them. |
+
+Logging goes to the `cec_playback` logger (adapter state at INFO, dropped
+events at WARNING, transmit failures at DEBUG), or to the `logger` you pass.
+
+## Requirements
+
+- Python 3.10 or later.
+- Linux with the CEC framework (`CONFIG_CEC_CORE`, present in Raspberry Pi
+  OS and most distribution kernels) and a CEC device node, usually
+  `/dev/cec0`. On a Raspberry Pi 4 or 5 that's the HDMI port nearest the
+  power socket.
+- Read/write access to the device: on Raspberry Pi OS, membership of the
+  `video` group.
+- Nothing else may hold the adapter in exclusive mode: stop `cec-client`,
+  Kodi or other CEC software first.
+- An architecture with the generic Linux ioctl encoding: x86, x86-64, 32-bit
+  ARM and arm64 (every Raspberry Pi). MIPS, PowerPC, SPARC and Alpha encode
+  ioctl numbers differently and are not supported.
+
+On other platforms `Adapter` raises `UnsupportedPlatformError`. The package
+still imports, and the message types and `Device` still work, so you can test
+your code with your own `Transport`.
+
+## Development
+
+```sh
+uv sync
+uv run pytest
+uv run ruff check . && uv run ruff format --check .
+uv run mypy --platform linux && uv run mypy --platform darwin
+```
+
+## Testing against vivid
+
+The kernel's `vivid` test driver emulates HDMI inputs and outputs with
+working CEC adapters, wired together like a TV and a player on one HDMI
+cable. `tests/test_vivid.py` uses that: a small TV emulator
+(`tests/vivid_tv.py`, raw ioctls) claims the TV address on vivid's HDMI
+input, and the library runs the playback device on the output, exactly as
+it would on a Raspberry Pi. The tests cover the claim and addresses, the
+TV's queries (OSD name, power status, menu status, physical address),
+remote keys, Set Stream Path / Routing Change / Active Source, standby in
+both directions, One Touch Play, Feature Abort, hotplug, `close()` from
+another thread, and the asyncio `events()` path.
+
+They are marked `vivid` and skipped unless these are set:
+
+| Variable | What it is |
+| --- | --- |
+| `CEC_TEST_TV` | The CEC node of vivid's HDMI input (the TV), e.g. `/dev/cec0`. |
+| `CEC_TEST_PLAYBACK` | The CEC node of vivid's HDMI output (the device under test), e.g. `/dev/cec1`. |
+| `CEC_TEST_VIDEO` | Optional, for the hotplug tests: the HDMI input's capture node, e.g. `/dev/video0`. |
+| `CEC_TEST_CONNECT` | With `CEC_TEST_VIDEO`: the value of its "Is Connected To" menu control that connects the input to the output (`1` is "None"). |
+| `CEC_TEST_CONTROL` | Optional: that control's id, if not `0x00f0f071` (vivid's first HDMI input). |
+
+On a Linux host (vivid comes with `linux-modules-extra` on Ubuntu; you
+also need `v4l-utils`):
+
+```sh
+eval "$(sudo CHMOD=1 scripts/vivid-setup.sh)"   # load vivid, connect the pair, print the variables
+uv run pytest -m vivid -v
+```
+
+From macOS, or to keep the tests in a container, load vivid in the
+container host (for example the podman machine VM) and run
+`scripts/test-vivid.sh`, which runs the tests in podman (or docker, with
+`CONTAINER_ENGINE=docker`) with the device nodes passed through:
+
+```sh
+CEC_TEST_TV=/dev/cec0 CEC_TEST_PLAYBACK=/dev/cec1 \
+CEC_TEST_VIDEO=/dev/video0 CEC_TEST_CONNECT=2 scripts/test-vivid.sh -v
+```
+
+The hotplug tests unplug and replug the pair and leave it connected. CI
+runs the same tests on `ubuntu-latest` (the `vivid` job).
+
+## Status
+
+v0.x: the API may still change. The protocol logic is ported from, and
+tested like, the Go library (Samsung TV message captures in the unit tests);
+the ioctl structs and numbers are checked against `<linux/cec.h>` in the unit
+tests, and the whole stack runs against the kernel CEC framework through
+vivid's virtual adapters (above). This Python port has **not yet been run
+against real CEC hardware**. Reports from TVs and adapters are welcome.
+
+## Licence
+
+MIT

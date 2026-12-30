@@ -1,0 +1,56 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cec-playback"
+version = "0.1.0"
+description = "A small HDMI-CEC playback device for Linux in pure Python: kernel CEC ioctls, no libcec."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Richard Wooding" }]
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["cec", "hdmi-cec", "hdmi", "raspberry-pi", "remote", "linux"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Multimedia :: Video",
+    "Topic :: System :: Hardware",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/richardwooding/cec-py"
+Repository = "https://github.com/richardwooding/cec-py"
+Issues = "https://github.com/richardwooding/cec-py/issues"
+"Go version" = "https://github.com/richardwooding/cec"
+
+[dependency-groups]
+test = ["pytest>=8"]
+dev = [{ include-group = "test" }, "ruff>=0.8", "mypy>=1.13"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cec_playback"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers"]
+markers = [
+    "vivid: integration tests against the kernel's vivid virtual CEC adapters (need CEC_TEST_TV and CEC_TEST_PLAYBACK)",
+]
+
+[tool.mypy]
+strict = true
+files = ["src", "tests", "examples"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF", "PIE", "PT", "C4"]

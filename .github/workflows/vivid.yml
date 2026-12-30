@@ -1,0 +1,32 @@
+name: vivid
+# Integration tests against the kernel's virtual CEC adapters: vivid's HDMI
+# input plays the TV, its HDMI output the playback device under test. See
+# "Testing against vivid" in README.md.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Weekly, to catch runner kernel or image changes that break vivid.
+    - cron: "29 4 * * 1"
+  workflow_dispatch:
+jobs:
+  vivid:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+      - name: Load vivid and connect its HDMI input to its output
+        run: |
+          sudo apt-get update
+          # vivid is in linux-modules-extra up to Ubuntu 24.04 and in the
+          # base linux-modules package (already installed) from 26.04.
+          extra="linux-modules-extra-$(uname -r)"
+          if apt-cache show "$extra" >/dev/null 2>&1; then
+            sudo apt-get install -y "$extra"
+          fi
+          sudo apt-get install -y v4l-utils
+          modinfo vivid >/dev/null
+          sudo CHMOD=1 scripts/vivid-setup.sh | sed 's/^export //' | tee -a "$GITHUB_ENV"
+      - run: uv run pytest -m vivid -v
