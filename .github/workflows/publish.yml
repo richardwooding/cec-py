@@ -1,9 +1,8 @@
 name: publish
-# Builds the sdist and wheel on every published GitHub release and uploads
-# them to PyPI with Trusted Publishing (no token). Upload is skipped until
-# the repository variable PYPI_PUBLISH is set to "true", which you do after
-# registering this workflow as a (pending) trusted publisher for the
-# cec-playback project on PyPI.
+# Builds the sdist and wheel on every published GitHub release (or on
+# demand) and uploads them to PyPI with Trusted Publishing: no token is
+# stored. The cec-playback project's trusted publisher on PyPI names this
+# repository, this workflow (publish.yml) and the pypi environment.
 on:
   release:
     types: [published]
@@ -26,7 +25,6 @@ jobs:
           path: dist/
   pypi:
     needs: build
-    if: vars.PYPI_PUBLISH == 'true'
     runs-on: ubuntu-latest
     environment: pypi
     permissions:

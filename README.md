@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/richardwooding/cec-py/actions/workflows/ci.yml/badge.svg)](https://github.com/richardwooding/cec-py/actions/workflows/ci.yml)
 [![vivid](https://github.com/richardwooding/cec-py/actions/workflows/vivid.yml/badge.svg)](https://github.com/richardwooding/cec-py/actions/workflows/vivid.yml)
+[![PyPI](https://img.shields.io/pypi/v/cec-playback.svg)](https://pypi.org/project/cec-playback/)
+[![Python versions](https://img.shields.io/pypi/pyversions/cec-playback.svg)](https://pypi.org/project/cec-playback/)
 
 A small HDMI-CEC playback device for Linux, in pure Python: no libcec, no
 compiled extensions and no runtime dependencies. It drives the kernel's CEC
@@ -14,8 +16,7 @@ A Python port of the Go library
 the same scope and behaviour.
 
 ```sh
-pip install cec-playback   # once published to PyPI; until then:
-pip install "cec-playback @ git+https://github.com/richardwooding/cec-py@v0.1.1"
+pip install cec-playback
 ```
 
 ## What it does
