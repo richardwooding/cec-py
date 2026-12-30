@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 
 import pytest
@@ -116,6 +117,66 @@ def test_osd_name_defaults_and_truncation() -> None:
     assert Device(FakeTransport(CONNECTED), osd_name="").osd_name == "Linux"
     long = Device(FakeTransport(CONNECTED), osd_name="A very long device name")
     assert long.osd_name == "A very long de"
+
+
+class NamedTransport(FakeTransport):
+    """A transport whose adapter answers Give OSD Name itself, like Adapter."""
+
+    def __init__(self, osd_name: str, state: State = CONNECTED) -> None:
+        super().__init__(state)
+        self.osd_name = osd_name
+
+
+@pytest.mark.parametrize(
+    ("transport", "opt", "want", "warn"),
+    [
+        pytest.param(FakeTransport(CONNECTED), None, "Linux", False, id="default"),
+        pytest.param(FakeTransport(CONNECTED), "Living room", "Living room", False, id="option only"),
+        pytest.param(NamedTransport("Kitchen"), None, "Kitchen", False, id="transport only"),
+        pytest.param(NamedTransport("Kitchen"), "Kitchen", "Kitchen", False, id="both equal"),
+        pytest.param(
+            NamedTransport("A very long device name"),
+            "A very long device",
+            "A very long de",
+            False,
+            id="equal after truncation",
+        ),
+        pytest.param(NamedTransport("Kitchen"), "Living room", "Kitchen", True, id="both differ"),
+        pytest.param(NamedTransport(""), "Living room", "Living room", False, id="transport name empty"),
+        pytest.param(NamedTransport(""), None, "Linux", False, id="neither"),
+        pytest.param(NamedTransport("Kitchen"), "", "Kitchen", False, id="option empty"),
+        pytest.param(
+            NamedTransport("Wohnzimmer Fe\u00fc"), None, "Wohnzimmer Fe", False, id="transport name truncated"
+        ),
+    ],
+)
+def test_osd_name_resolution(
+    transport: FakeTransport, opt: str | None, want: str, warn: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="cec_playback"):
+        d = Device(transport, osd_name=opt)
+    assert d.osd_name == want
+    warned = [
+        r for r in caplog.records if r.levelno == logging.WARNING and "the TV sees the adapter's" in r.message
+    ]
+    assert bool(warned) == warn, caplog.text
+
+
+def test_osd_name_ignores_non_string_transport_attribute() -> None:
+    ft = FakeTransport(CONNECTED)
+    ft.osd_name = 42  # type: ignore[attr-defined]
+    assert Device(ft, osd_name="Living room").osd_name == "Living room"
+
+
+def test_osd_name_from_transport_answers_query() -> None:
+    # The Device's own Give OSD Name reply (for transports that pass the
+    # query on) uses the transport's name too.
+    nt = NamedTransport("Kitchen")
+    d = Device(nt)
+    d.handle(nt.state())
+    nt.take()
+    d.handle(frame(0x04, Opcode.GIVE_OSD_NAME))
+    assert nt.take() == [Msg(LogicalAddr.PLAYBACK_1, LogicalAddr.TV, Opcode.SET_OSD_NAME, b"Kitchen")]
 
 
 def test_set_stream_path_makes_us_active(device: Fixture) -> None:

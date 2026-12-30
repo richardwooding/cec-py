@@ -36,7 +36,11 @@ class Adapter:
     """A Linux CEC adapter configured as a playback device; implements :class:`Transport`.
 
     Opening it sets initiator+follower mode and asks the kernel to claim a
-    playback logical address with ``osd_name``. The claim completes in the
+    playback logical address with ``osd_name``: the name the TV shows for this
+    device, at most 14 bytes of UTF-8 (longer names are cut on a character
+    boundary), ``"Linux"`` if empty. The kernel answers the TV's
+    <Give OSD Name> with it, and a :class:`Device` on this adapter takes it
+    from :attr:`osd_name`, so give the name here only. The claim completes in the
     background and arrives as a state change from :meth:`receive`. If the
     adapter is already configured exactly that way (by an earlier run, say),
     the configuration and its claimed address are kept.
@@ -52,6 +56,7 @@ class Adapter:
         if not _SUPPORTED:
             raise UnsupportedPlatformError("cec: only supported on Linux")
         self._tx_lock = threading.Lock()
+        self._osd_name = ""
         self._close_lock = threading.Lock()
         self._fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
         # A pipe that close() writes to, so that a receive() blocked in poll()
@@ -77,7 +82,10 @@ class Adapter:
             raise CECError(f"cec: {what}: {exc}") from exc
 
     def _claim(self, osd_name: str) -> None:
-        want = _abi.playback_log_addrs(_abi.truncate_osd_name(osd_name))
+        # With no name the kernel feature-aborts <Give OSD Name>.
+        name = _abi.truncate_osd_name(osd_name) or _abi.DEFAULT_OSD_NAME.encode()
+        self._osd_name = name.decode()
+        want = _abi.playback_log_addrs(name)
         cur = _abi.empty_log_addrs()
         self._ioctl_or_raise(_abi.CEC_ADAP_G_LOG_ADDRS, cur, "get log addrs")
         if _abi.same_log_addrs_config(cur, want):
@@ -89,6 +97,14 @@ class Adapter:
         # Non-blocking fd: the kernel claims the address in the background and
         # reports it with a state-change event.
         self._ioctl_or_raise(_abi.CEC_ADAP_S_LOG_ADDRS, want, "set log addrs")
+
+    @property
+    def osd_name(self) -> str:
+        """The OSD name claimed, after truncation and defaulting.
+
+        The kernel answers the TV's <Give OSD Name> with it.
+        """
+        return self._osd_name
 
     def fileno(self) -> int:
         return self._fd

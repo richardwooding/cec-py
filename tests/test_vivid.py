@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import queue
 import threading
@@ -138,10 +139,11 @@ def tv() -> Iterator[TV]:
         t.close()
 
 
-def start_playback(**kwargs: object) -> Playback:
+def start_playback(adapter_name: str = OSD_NAME, **kwargs: object) -> Playback:
+    """Open the playback adapter as ``adapter_name`` and run a Device on it (``kwargs`` go to Device)."""
     events = Events()
-    adapter = Adapter(PLAYBACK_PATH, OSD_NAME)
-    device = Device(adapter, osd_name=OSD_NAME, on_event=events, **kwargs)  # type: ignore[arg-type]
+    adapter = Adapter(PLAYBACK_PATH, adapter_name)
+    device = Device(adapter, on_event=events, **kwargs)  # type: ignore[arg-type]
     stop = threading.Event()
     thread = threading.Thread(target=device.run, args=(stop,), kwargs={"poll_interval": 0.05}, daemon=True)
     thread.start()
@@ -203,7 +205,7 @@ def test_new_osd_name_claims_afresh(tv: TV) -> None:
     # kernel claims again and announces it, and answers with the new name.
     name = "renamed \u00e9\u00e9\u00e9\u00e9"  # 16 bytes of UTF-8, cut to 14 on a character boundary
     with Adapter(PLAYBACK_PATH, name) as ad:
-        dev = Device(ad, osd_name=name)
+        dev = Device(ad)
         deadline = time.monotonic() + CLAIM_TIMEOUT
         while dev.state.logical == LogicalAddr.UNREGISTERED and time.monotonic() < deadline:
             item = ad.receive(deadline - time.monotonic())
@@ -232,6 +234,75 @@ def test_give_osd_name(tv: TV, playback: Playback) -> None:
     # The kernel answers this one itself, from the name Adapter() claimed with.
     tv.send(Opcode.GIVE_OSD_NAME)
     tv.expect(from_me(Opcode.SET_OSD_NAME, OSD_NAME.encode(), LogicalAddr.TV), what="Set OSD Name")
+
+
+def expect_osd_name(tv: TV, want: str) -> None:
+    """Ask the playback device for its OSD name as the TV; check the answer and that no second one follows."""
+    tv.send(Opcode.GIVE_OSD_NAME)
+    tv.expect(from_me(Opcode.SET_OSD_NAME, want.encode(), LogicalAddr.TV), what="Set OSD Name")
+    # Answered after anything else queued for the first query.
+    tv.send(Opcode.GIVE_DEVICE_POWER_STATUS)
+    extra: list[Msg] = []
+
+    def sync(m: Msg) -> bool:
+        if from_me(Opcode.SET_OSD_NAME)(m):
+            extra.append(m)
+        return from_me(Opcode.REPORT_POWER_STATUS, destination=LogicalAddr.TV)(m)
+
+    tv.expect(sync, what="Report Power Status (sync)")
+    assert not extra, f"second Set OSD Name: {extra}"
+
+
+@contextlib.contextmanager
+def playback_named(adapter_name: str, claimed_as: str | None = None, **kwargs: object) -> Iterator[Playback]:
+    """A connected Playback whose adapter is opened as ``adapter_name``.
+
+    The adapter is first left configured as ``claimed_as`` (default
+    ``adapter_name``) at ME, so an Adapter that keeps the identical
+    configuration starts at a known address.
+    """
+    configure_playback(PLAYBACK_PATH, adapter_name if claimed_as is None else claimed_as, ME)
+    pb = start_playback(adapter_name, **kwargs)
+    try:
+        pb.events.expect(EventKind.CONNECTED, CLAIM_TIMEOUT)
+        yield pb
+    finally:
+        stop_playback(pb)
+
+
+def test_osd_name_from_adapter(tv: TV) -> None:
+    # The name given to Adapter is the one the TV sees, and the Device takes it from the adapter.
+    name = "Adapter name"
+    with playback_named(name) as pb:
+        assert pb.adapter.osd_name == name
+        assert pb.device.osd_name == name
+        assert pb.device.state == State(PLAYBACK_PHYS, ME)
+        expect_osd_name(tv, name)
+
+
+def test_osd_name_mismatch_warns_and_adapter_wins(tv: TV, caplog: pytest.LogCaptureFixture) -> None:
+    with (
+        caplog.at_level(logging.WARNING, logger="cec_playback"),
+        playback_named("Adapter name", osd_name="Device name") as pb,
+    ):
+        warnings = [
+            r
+            for r in caplog.records
+            if r.levelno == logging.WARNING and "the TV sees the adapter's" in r.message
+        ]
+        assert warnings, caplog.text
+        assert pb.device.osd_name == "Adapter name"
+        expect_osd_name(tv, "Adapter name")
+
+
+def test_empty_adapter_name_claims_default(tv: TV) -> None:
+    # With no name the kernel would feature-abort Give OSD Name; Adapter claims "Linux" instead.
+    # Left configured as "Linux" first, Adapter(path, "") keeps that configuration rather than reclaiming.
+    with playback_named("", claimed_as="Linux") as pb:
+        assert pb.adapter.osd_name == "Linux"
+        assert pb.device.osd_name == "Linux"
+        assert pb.device.state == State(PLAYBACK_PHYS, ME)
+        expect_osd_name(tv, "Linux")
 
 
 def test_give_device_power_status(tv: TV, playback: Playback) -> None:
@@ -425,7 +496,7 @@ def test_async_events_end_to_end(tv: TV) -> None:
     async def main() -> list[Event]:
         got: list[Event] = []
         with Adapter(PLAYBACK_PATH, OSD_NAME) as ad:
-            dev = Device(ad, osd_name=OSD_NAME)
+            dev = Device(ad)
             async with contextlib.aclosing(dev.events()) as events:
 
                 async def next_event() -> Event:
