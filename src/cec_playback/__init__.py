@@ -6,9 +6,12 @@ many other single-board computers, and Pulse-Eight USB adapters (pulse8-cec).
 
 A :class:`Device` claims a playback logical address and handles what a media
 player needs: remote-control keys as press and release events, One Touch Play,
-TV standby, active-source tracking, connect/disconnect, and answering the TV's
-OSD name, power status and menu status queries. It is not a full libcec
-replacement: no recording, tuner or audio-system support, and no bus scanning.
+TV standby, active-source tracking, connect/disconnect, volume keys
+(:meth:`Device.volume_up`, :meth:`Device.volume_down`, :meth:`Device.mute`,
+sent to the audio system if one is on the bus, else the TV), and answering
+the TV's OSD name, power status and menu status queries. It is not a full
+libcec replacement: no recording or tuner support, no audio-system support
+beyond the volume keys, and no bus scanning.
 
 ::
 
@@ -29,7 +32,7 @@ work, e.g. in tests.
 """
 
 from ._adapter import Adapter
-from ._device import Device, Event, EventHandler, EventKind, State, Transport
+from ._device import Device, Event, EventHandler, EventKind, State, Transport, VolumeTarget
 from ._keys import Key
 from ._msg import (
     INVALID_PHYS_ADDR,
@@ -65,6 +68,7 @@ __all__ = [
     "State",
     "Transport",
     "UnsupportedPlatformError",
+    "VolumeTarget",
 ]
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"

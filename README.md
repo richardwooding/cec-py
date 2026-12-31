@@ -36,14 +36,18 @@ player needs:
 - **Active source:** `EventKind.ACTIVE_SOURCE` / `EventKind.INACTIVE_SOURCE`
   when the TV switches to or away from your input; `device.active` reports
   the current state.
+- **Volume:** `volume_up()`, `volume_down()` and `mute()` send the volume
+  keys to the audio system if there is one, otherwise to the TV (see
+  [Volume](#volume)).
 - **Connection:** `EventKind.CONNECTED` / `EventKind.DISCONNECTED` as the
   HDMI link comes and goes (the TV is turned off and on, the cable is
   replugged).
 - Answers the TV's queries: OSD name (the name the TV shows for your
   device), power status and menu status, and feature-aborts the rest.
 
-It isn't a full libcec replacement: no recording devices, tuners, audio
-systems or bus scanning.
+It isn't a full libcec replacement: no recording devices, tuners or bus
+scanning, and no audio-system support beyond sending the volume keys (no
+System Audio Mode control, no volume level, no ARC).
 
 ## Example
 
@@ -100,16 +104,46 @@ garbage-collected.)
 scp -r . pi.local:cec-py && ssh pi.local 'cd cec-py && uv run examples/remote.py --wake'
 ```
 
+## Volume
+
+`volume_up()`, `volume_down()` and `mute()` each send a remote-control key
+press and release (`<User Control Pressed>` then `<User Control Released>`),
+the same frames a remote sends. `mute()` sends the Mute key, which toggles.
+
+Where they go is set by `Device(volume_target=...)`:
+
+- `"auto"` (the default): to the audio system (logical address 5) if the
+  device has seen one on the bus, otherwise to the TV (0). The CEC spec has
+  volume keys go to the audio system when there is one; a TV with a soundbar
+  on ARC usually passes them on itself. The device counts an audio system as
+  present once it receives any message from address 5. It asks for one when
+  it connects (`<Give System Audio Mode Status>` to address 5), and forgets
+  it when the HDMI link goes down. `device.audio_system_present` says
+  whether one has been seen.
+- `"tv"`: always to the TV.
+- `"audio_system"`: always to the audio system.
+
+(`VolumeTarget.AUTO`, `VolumeTarget.TV` and `VolumeTarget.AUDIO_SYSTEM` are
+the same values as an enum.) Like `standby_tv()`, the methods don't raise if
+the transmit fails; the failure is logged at DEBUG.
+
+This follows the CEC spec but hasn't been tried against a real TV or
+soundbar yet, and TVs and soundbars differ in what they accept: some ignore
+volume keys from a playback device, or only act on them in some modes. If
+`"auto"` picks the wrong device for your setup, set the target explicitly.
+
 ## API
 
 | Name | What it is |
 | --- | --- |
 | `Adapter(path="/dev/cec0", osd_name="Linux")` | The Linux transport. `osd_name` is the name the TV shows (an empty name claims `Linux`); `Adapter.osd_name` is the name claimed, after truncation. Context manager; `close()` (safe from another thread: it wakes a blocked `receive()`), `fileno()`. Keeps the logical address an identical earlier configuration claimed. Raises `UnsupportedPlatformError` off Linux. |
-| `Device(transport, *, osd_name=None, wake_tv, on_event, logger)` | The playback-device state machine. Takes its OSD name from the transport's `osd_name` attribute if it has one, else `osd_name`, else `Linux`. |
+| `Device(transport, *, osd_name=None, wake_tv, on_event, logger, volume_target="auto")` | The playback-device state machine. Takes its OSD name from the transport's `osd_name` attribute if it has one, else `osd_name`, else `Linux`. `volume_target` is a `VolumeTarget` or its value: `"auto"`, `"tv"` or `"audio_system"`. |
 | `Device.run(stop=None, *, poll_interval=0.25)` | Blocking loop until the `threading.Event` is set. |
 | `Device.events()` | Async iterator of events (runs `run()` on a worker thread). |
 | `Device.one_touch_play()`, `Device.standby_tv()` | Wake and switch the TV to this input; put the TV to standby. |
+| `Device.volume_up()`, `Device.volume_down()`, `Device.mute()` | Press and release a volume key, sent to the volume target (see [Volume](#volume)). |
 | `Device.active`, `Device.state`, `Device.osd_name` | Active-source flag, last address state, effective OSD name. |
+| `Device.audio_system_present`, `Device.volume_target` | Whether an audio system has been seen on the bus since connecting; the `volume_target` option. |
 | `Device.handle(msg_or_state)` | Feed one received `Msg` or `State` (what `run()` does; useful in tests). |
 | `Event(kind, key=None, pressed=False)` | Frozen dataclass; `EventKind` is a `str` enum (`"key"`, `"standby"`…). |
 | `Transport` | `typing.Protocol`: `receive(timeout) -> Msg \| State \| None`, `transmit(msg)`, `state()`, `close()`. Optionally an `osd_name: str` attribute: the name the adapter answers `<Give OSD Name>` with. |

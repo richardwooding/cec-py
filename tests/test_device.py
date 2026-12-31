@@ -21,6 +21,7 @@ from cec_playback import (
     Opcode,
     PhysAddr,
     State,
+    VolumeTarget,
 )
 
 from .conftest import CONNECTED, FakeTransport, Recorder, frame, make_device
@@ -251,8 +252,12 @@ def test_wake_tv_on_connect() -> None:
     assert ft.take() == [], "sent while disconnected"
     d.handle(CONNECTED)
     sent = ft.take()
-    assert [m.opcode for m in sent] == [Opcode.IMAGE_VIEW_ON, Opcode.ACTIVE_SOURCE]
-    assert sent[1] == Msg.new(4, 15, Opcode.ACTIVE_SOURCE, 0x10, 0x00)
+    assert [m.opcode for m in sent] == [
+        Opcode.GIVE_SYSTEM_AUDIO_MODE_STATUS,
+        Opcode.IMAGE_VIEW_ON,
+        Opcode.ACTIVE_SOURCE,
+    ]
+    assert sent[2] == Msg.new(4, 15, Opcode.ACTIVE_SOURCE, 0x10, 0x00)
     assert [e.kind for e in rec.drain()] == [EventKind.CONNECTED, EventKind.ACTIVE_SOURCE]
     d.handle(State())
     assert rec.drain() == [Event(EventKind.DISCONNECTED)]
@@ -263,6 +268,165 @@ def test_standby_tv(device: Fixture) -> None:
     ft.take()
     d.standby_tv()
     assert ft.take() == [Msg.new(4, 0, Opcode.STANDBY)]
+
+
+# -- volume -------------------------------------------------------------------
+
+VOLUME_METHODS = [
+    ("volume_up", Key.VOLUME_UP),
+    ("volume_down", Key.VOLUME_DOWN),
+    ("mute", Key.MUTE),
+]
+
+
+def key_frames(dest: int, key: Key) -> list[Msg]:
+    """What one volume method should send: pressed with the key, then released."""
+    return [
+        Msg(LogicalAddr.PLAYBACK_1, dest, Opcode.USER_CONTROL_PRESSED, bytes([key])),
+        Msg(LogicalAddr.PLAYBACK_1, dest, Opcode.USER_CONTROL_RELEASED),
+    ]
+
+
+@pytest.mark.parametrize(("method", "key"), VOLUME_METHODS)
+def test_volume_frames_go_to_tv_without_audio_system(device: Fixture, method: str, key: Key) -> None:
+    d, ft, _ = device
+    ft.take()
+    assert d.volume_target is VolumeTarget.AUTO
+    assert not d.audio_system_present
+    getattr(d, method)()
+    sent = ft.take()
+    assert sent == key_frames(LogicalAddr.TV, key)
+    assert [m.encode() for m in sent] == [bytes([0x40, 0x44, int(key)]), bytes([0x40, 0x45])]
+
+
+@pytest.mark.parametrize(("method", "key"), VOLUME_METHODS)
+def test_volume_frames_go_to_audio_system_once_seen(device: Fixture, method: str, key: Key) -> None:
+    d, ft, _ = device
+    d.handle(frame(0x54, Opcode.SYSTEM_AUDIO_MODE_STATUS, 0x01))  # the reply to our query
+    assert d.audio_system_present
+    ft.take()
+    getattr(d, method)()
+    sent = ft.take()
+    assert sent == key_frames(LogicalAddr.AUDIO_SYSTEM, key)
+    assert [m.encode() for m in sent] == [bytes([0x45, 0x44, int(key)]), bytes([0x45, 0x45])]
+
+
+@pytest.mark.parametrize(
+    "msg",
+    [
+        frame(0x5F, Opcode.REPORT_PHYSICAL_ADDR, 0x11, 0x00, 0x05),
+        frame(0x5F, Opcode.SET_SYSTEM_AUDIO_MODE, 0x01),
+        frame(0x5F, Opcode.ACTIVE_SOURCE, 0x11, 0x00),
+        frame(0x50, Opcode.REPORT_POWER_STATUS, 0x00),  # to someone else
+    ],
+    ids=["report-phys", "set-system-audio-mode", "active-source", "directed-elsewhere"],
+)
+def test_any_message_from_audio_system_marks_it_present(device: Fixture, msg: Msg) -> None:
+    d, _, _ = device
+    assert not d.audio_system_present
+    d.handle(msg)
+    assert d.audio_system_present
+
+
+def test_messages_from_others_do_not_mark_audio_system(device: Fixture) -> None:
+    d, _, _ = device
+    d.handle(frame(0x0F, Opcode.REPORT_PHYSICAL_ADDR, 0x00, 0x00, 0x00))
+    d.handle(frame(0x84, Opcode.GIVE_OSD_NAME))
+    assert not d.audio_system_present
+
+
+def test_system_audio_mode_status_reply_is_not_aborted(device: Fixture) -> None:
+    d, ft, _ = device
+    ft.take()
+    d.handle(frame(0x54, Opcode.SYSTEM_AUDIO_MODE_STATUS, 0x01))
+    assert ft.take() == []
+
+
+def test_audio_system_queried_on_each_connect() -> None:
+    ft = FakeTransport(State(INVALID_PHYS_ADDR, LogicalAddr.UNREGISTERED))
+    d = Device(ft)
+    d.handle(ft.state())
+    assert ft.take() == [], "sent while disconnected"
+    query = Msg.new(LogicalAddr.PLAYBACK_1, LogicalAddr.AUDIO_SYSTEM, Opcode.GIVE_SYSTEM_AUDIO_MODE_STATUS)
+    assert query.encode() == bytes([0x45, 0x7D])
+    d.handle(CONNECTED)
+    assert ft.take() == [query]
+    d.handle(CONNECTED)  # no change: no second query
+    assert ft.take() == []
+    d.handle(State())
+    d.handle(CONNECTED)
+    assert ft.take() == [query], "asked again on reconnecting"
+
+
+def test_disconnect_clears_audio_system(device: Fixture) -> None:
+    d, ft, _ = device
+    d.handle(frame(0x5F, Opcode.SET_SYSTEM_AUDIO_MODE, 0x01))
+    assert d.audio_system_present
+    d.handle(State())  # unplugged
+    assert not d.audio_system_present
+    d.handle(CONNECTED)
+    ft.take()
+    d.volume_up()
+    assert ft.take() == key_frames(LogicalAddr.TV, Key.VOLUME_UP)
+
+
+@pytest.mark.parametrize("target", [VolumeTarget.TV, "tv"])
+def test_volume_target_tv_ignores_audio_system(target: VolumeTarget | str) -> None:
+    d, ft, _ = make_device(volume_target=target)
+    assert d.volume_target is VolumeTarget.TV
+    d.handle(frame(0x5F, Opcode.SET_SYSTEM_AUDIO_MODE, 0x01))
+    assert d.audio_system_present
+    ft.take()
+    d.mute()
+    assert ft.take() == key_frames(LogicalAddr.TV, Key.MUTE)
+
+
+@pytest.mark.parametrize("target", [VolumeTarget.AUDIO_SYSTEM, "audio_system"])
+def test_volume_target_audio_system_without_one_seen(target: VolumeTarget | str) -> None:
+    d, ft, _ = make_device(volume_target=target)
+    assert d.volume_target is VolumeTarget.AUDIO_SYSTEM
+    assert not d.audio_system_present
+    ft.take()
+    d.volume_down()
+    assert ft.take() == key_frames(LogicalAddr.AUDIO_SYSTEM, Key.VOLUME_DOWN)
+
+
+def test_volume_target_rejects_unknown_values() -> None:
+    with pytest.raises(ValueError, match="soundbar"):
+        Device(FakeTransport(CONNECTED), volume_target="soundbar")
+
+
+def test_volume_while_disconnected_behaves_like_standby_tv() -> None:
+    # Like standby_tv(): sent from the unregistered address, and a transmit
+    # error is logged, not raised.
+    ft = FakeTransport(State())
+    d = Device(ft)
+    d.handle(ft.state())
+    d.standby_tv()
+    d.volume_up()
+    assert ft.take() == [
+        Msg.new(LogicalAddr.UNREGISTERED, LogicalAddr.TV, Opcode.STANDBY),
+        Msg.new(LogicalAddr.UNREGISTERED, LogicalAddr.TV, Opcode.USER_CONTROL_PRESSED, Key.VOLUME_UP),
+        Msg.new(LogicalAddr.UNREGISTERED, LogicalAddr.TV, Opcode.USER_CONTROL_RELEASED),
+    ]
+
+    def fail(_: Msg) -> None:
+        raise OSError("not connected")
+
+    ft.transmit = fail  # type: ignore[method-assign,assignment]
+    d.volume_up()
+    d.mute()
+
+
+def test_volume_keys_received_are_still_key_events(device: Fixture) -> None:
+    d, _, rec = device
+    rec.drain()
+    d.handle(frame(0x04, Opcode.USER_CONTROL_PRESSED, Key.VOLUME_UP))
+    d.handle(frame(0x04, Opcode.USER_CONTROL_RELEASED))
+    assert rec.drain() == [
+        Event(EventKind.KEY, Key.VOLUME_UP, pressed=True),
+        Event(EventKind.KEY, Key.VOLUME_UP, pressed=False),
+    ]
 
 
 def test_transmit_and_handler_errors_do_not_stop_the_device(device: Fixture) -> None:
