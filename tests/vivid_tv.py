@@ -16,7 +16,7 @@ import sys
 import time
 from collections.abc import Callable
 
-from cec_playback import LogicalAddr, Msg
+from cec_playback import LogicalAddr, Msg, Opcode
 from cec_playback import _abi as abi
 
 if sys.platform == "linux":
@@ -35,10 +35,22 @@ else:
 CEC_LOG_ADDR_TYPE_TV = 0
 CEC_OP_PRIM_DEVTYPE_TV = 0
 CEC_OP_ALL_DEVTYPE_TV = 0x80
+CEC_LOG_ADDR_TYPE_AUDIOSYSTEM = 4
+CEC_OP_PRIM_DEVTYPE_AUDIOSYSTEM = 5
+CEC_OP_ALL_DEVTYPE_AUDIOSYSTEM = 0x08
 CEC_OP_CEC_VERSION_2_0 = 6
 
 
-def tv_log_addrs(osd_name: bytes = b"vivid TV") -> bytearray:
+def tv_log_addrs(osd_name: bytes = b"vivid TV", *, audio_system: bool = False) -> bytearray:
+    """The TV's configuration, or with ``audio_system`` an audio system's (logical address 5)."""
+    if audio_system:
+        prim, types, all_types = (
+            CEC_OP_PRIM_DEVTYPE_AUDIOSYSTEM,
+            CEC_LOG_ADDR_TYPE_AUDIOSYSTEM,
+            CEC_OP_ALL_DEVTYPE_AUDIOSYSTEM,
+        )
+    else:
+        prim, types, all_types = CEC_OP_PRIM_DEVTYPE_TV, CEC_LOG_ADDR_TYPE_TV, CEC_OP_ALL_DEVTYPE_TV
     return bytearray(
         abi.CEC_LOG_ADDRS.pack(
             bytes([abi.CEC_LOG_ADDR_INVALID] * abi.MAX_LOG_ADDRS),
@@ -48,9 +60,9 @@ def tv_log_addrs(osd_name: bytes = b"vivid TV") -> bytearray:
             abi.CEC_VENDOR_ID_NONE,
             0,
             osd_name[: abi.OSD_NAME_MAX],
-            bytes([CEC_OP_PRIM_DEVTYPE_TV, 0, 0, 0]),
-            bytes([CEC_LOG_ADDR_TYPE_TV, 0, 0, 0]),
-            bytes([CEC_OP_ALL_DEVTYPE_TV, 0, 0, 0]),
+            bytes([prim, 0, 0, 0]),
+            bytes([types, 0, 0, 0]),
+            bytes([all_types, 0, 0, 0]),
             b"",
         )
     )
@@ -61,10 +73,19 @@ class Timeout(AssertionError):
 
 
 class TV:
-    """The TV end of the bus, claimed as logical address 0."""
+    """The TV end of the bus, claimed as logical address 0.
 
-    def __init__(self, path: str, *, claim_timeout: float = 10.0) -> None:
+    With ``audio_system`` the adapter claims logical address 5 instead, so the
+    bus has an audio system (a soundbar) on it and no TV. vivid links one HDMI
+    output to each input, so there is no third adapter for a separate
+    soundbar, and the kernel would not claim TV and audio system together on
+    one adapter (EINVAL from CEC_ADAP_S_LOG_ADDRS; ``cec-ctl --tv --audio``
+    claims nothing either).
+    """
+
+    def __init__(self, path: str, *, claim_timeout: float = 10.0, audio_system: bool = False) -> None:
         self.path = path
+        self.audio_system = audio_system
         self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
         try:
             ioctl(
@@ -93,14 +114,19 @@ class TV:
         ioctl(self.fd, abi.CEC_ADAP_G_PHYS_ADDR, buf)
         return int(abi.CEC_PHYS_ADDR.unpack(buf)[0])
 
+    def _claimed(self) -> bool:
+        want = [LogicalAddr.AUDIO_SYSTEM] if self.audio_system else [LogicalAddr.TV]
+        la = self.log_addrs()
+        return list(la.log_addr[: la.num_log_addrs]) == want
+
     def _claim(self, timeout: float) -> None:
-        if self.log_addrs().primary == LogicalAddr.TV:
-            return  # still configured as the TV from an earlier run
+        if self._claimed():
+            return  # still configured like this from an earlier run
         if self.log_addrs().num_log_addrs > 0:
             ioctl(self.fd, abi.CEC_ADAP_S_LOG_ADDRS, abi.empty_log_addrs())
-        ioctl(self.fd, abi.CEC_ADAP_S_LOG_ADDRS, tv_log_addrs())
+        ioctl(self.fd, abi.CEC_ADAP_S_LOG_ADDRS, tv_log_addrs(audio_system=self.audio_system))
         deadline = time.monotonic() + timeout
-        while self.log_addrs().primary != LogicalAddr.TV:
+        while not self._claimed():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise Timeout(f"{self.path}: TV did not claim logical address 0")
@@ -167,6 +193,37 @@ class TV:
             timeout,
             what=f"opcode {opcode:#04x}",
         )
+
+    def expect_user_control(
+        self,
+        key: int,
+        *,
+        initiator: int,
+        destination: int = LogicalAddr.TV,
+        timeout: float = 5.0,
+    ) -> tuple[Msg, Msg]:
+        """Wait for <User Control Pressed> ``key`` and then <User Control Released>, both
+        from ``initiator`` to ``destination``: what a remote (or a volume method) sends."""
+
+        def is_pair_frame(opcode: int, operands: bytes) -> Callable[[Msg], bool]:
+            return lambda m: (
+                m.initiator == initiator
+                and m.destination == destination
+                and m.opcode == opcode
+                and m.operands == operands
+            )
+
+        pressed = self.expect(
+            is_pair_frame(Opcode.USER_CONTROL_PRESSED, bytes([key])),
+            timeout,
+            what=f"User Control Pressed {int(key):#04x} {initiator:X}->{destination:X}",
+        )
+        released = self.expect(
+            is_pair_frame(Opcode.USER_CONTROL_RELEASED, b""),
+            timeout,
+            what=f"User Control Released {initiator:X}->{destination:X}",
+        )
+        return pressed, released
 
     def drain(self, quiet: float = 0.2) -> list[Msg]:
         """Read frames until the bus has been quiet for ``quiet`` seconds."""

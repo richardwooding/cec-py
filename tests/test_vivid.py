@@ -416,6 +416,60 @@ def test_wake_tv_on_connect(tv: TV) -> None:
         stop_playback(pb)
 
 
+# -- volume -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("method", "key"),
+    [("volume_up", Key.VOLUME_UP), ("volume_down", Key.VOLUME_DOWN), ("mute", Key.MUTE)],
+)
+def test_volume_keys_reach_the_tv(tv: TV, playback: Playback, method: str, key: Key) -> None:
+    # No audio system on the bus: the auto target is the TV.
+    assert not playback.device.audio_system_present
+    getattr(playback.device, method)()
+    tv.expect_user_control(key, initiator=ME, destination=LogicalAddr.TV)
+    assert not playback.device.audio_system_present
+
+
+@pytest.fixture
+def audio_system() -> Iterator[TV]:
+    """The HDMI input's adapter claimed as an audio system (logical address 5) instead of the TV."""
+    ensure_plugged()
+    t = TV(TV_PATH, audio_system=True)
+    try:
+        configure_playback(PLAYBACK_PATH, OSD_NAME, ME)
+        t.drain(0.05)
+        yield t
+    finally:
+        # Back to a plain TV, so the other tests have no audio system.
+        t.close()
+        TV(TV_PATH).close()
+
+
+def test_volume_keys_go_to_the_audio_system(audio_system: TV) -> None:
+    tv = audio_system
+    pb = start_playback()
+    try:
+        pb.events.expect(EventKind.CONNECTED, CLAIM_TIMEOUT)
+        # The device asks the audio system for its status when it connects;
+        # answer from 5 as a soundbar would.
+        tv.expect(
+            from_me(Opcode.GIVE_SYSTEM_AUDIO_MODE_STATUS, b"", LogicalAddr.AUDIO_SYSTEM),
+            what="Give System Audio Mode Status",
+        )
+        tv.transmit(Msg.new(LogicalAddr.AUDIO_SYSTEM, ME, Opcode.SYSTEM_AUDIO_MODE_STATUS, 0x01))
+        deadline = time.monotonic() + TIMEOUT
+        while not pb.device.audio_system_present:
+            assert time.monotonic() < deadline, "audio system not detected"
+            time.sleep(0.02)
+        pb.device.volume_up()
+        tv.expect_user_control(Key.VOLUME_UP, initiator=ME, destination=LogicalAddr.AUDIO_SYSTEM)
+        pb.device.mute()
+        tv.expect_user_control(Key.MUTE, initiator=ME, destination=LogicalAddr.AUDIO_SYSTEM)
+    finally:
+        stop_playback(pb)
+
+
 # -- hotplug ----------------------------------------------------------------------
 
 

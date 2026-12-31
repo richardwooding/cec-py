@@ -106,6 +106,20 @@ class Event:
 EventHandler = Callable[[Event], None]
 
 
+class VolumeTarget(str, enum.Enum):
+    """Where :meth:`Device.volume_up`, :meth:`Device.volume_down` and :meth:`Device.mute` send their keys."""
+
+    AUTO = "auto"
+    """The audio system (logical address 5) once one has been seen on the bus, otherwise the TV."""
+    TV = "tv"
+    """Always the TV (logical address 0)."""
+    AUDIO_SYSTEM = "audio_system"
+    """Always the audio system (logical address 5)."""
+
+    def __str__(self) -> str:
+        return self.value
+
+
 class Device:
     """Runs the playback-device side of the CEC protocol over a :class:`Transport`.
 
@@ -124,6 +138,11 @@ class Device:
     transport that has no name of its own, the device answers
     <Give OSD Name> with ``osd_name``. Default ``"Linux"``. ``wake_tv`` powers the TV on and switches it
     to this input whenever a sink is connected (One Touch Play).
+
+    ``volume_target`` picks where the volume keys go (a :class:`VolumeTarget`
+    or its string value): ``"auto"`` (the default) sends them to the audio
+    system once one has been seen on the bus, and to the TV until then;
+    ``"tv"`` and ``"audio_system"`` always send them there.
     """
 
     def __init__(
@@ -134,9 +153,11 @@ class Device:
         wake_tv: bool = False,
         on_event: EventHandler | None = None,
         logger: logging.Logger | None = None,
+        volume_target: VolumeTarget | str = VolumeTarget.AUTO,
     ) -> None:
         self._t = transport
         self._wake_tv = wake_tv
+        self._volume_target = VolumeTarget(volume_target)
         self._log = logger or _log
         self._osd_name = _resolve_osd_name(transport, osd_name, self._log)
         self._handlers: list[EventHandler] = [on_event] if on_event is not None else []
@@ -147,6 +168,7 @@ class Device:
         self._last_key: Key | None = None
         self._key_held = False
         self._connected = False
+        self._audio_system = False
 
     # -- public API -------------------------------------------------------
 
@@ -166,6 +188,22 @@ class Device:
         """The last address state seen."""
         with self._lock:
             return self._state
+
+    @property
+    def volume_target(self) -> VolumeTarget:
+        """Where the volume keys go: the ``volume_target`` option."""
+        return self._volume_target
+
+    @property
+    def audio_system_present(self) -> bool:
+        """Whether an audio system (logical address 5) has been seen since the device connected.
+
+        Set by any message received from logical address 5, including the
+        reply to the <Give System Audio Mode Status> the device sends it on
+        connecting; cleared when the device disconnects.
+        """
+        with self._lock:
+            return self._audio_system
 
     def run(self, stop: threading.Event | None = None, *, poll_interval: float = 0.25) -> None:
         """Process messages until ``stop`` is set (forever if None).
@@ -243,6 +281,18 @@ class Device:
             s = self._state
         self._send(Msg.new(s.logical, LogicalAddr.TV, Opcode.STANDBY))
 
+    def volume_up(self) -> None:
+        """Press and release Volume Up, sent to the volume target (see ``volume_target``)."""
+        self._volume_key(Key.VOLUME_UP)
+
+    def volume_down(self) -> None:
+        """Press and release Volume Down, sent to the volume target (see ``volume_target``)."""
+        self._volume_key(Key.VOLUME_DOWN)
+
+    def mute(self) -> None:
+        """Press and release Mute (a toggle, as on a remote), sent to the volume target."""
+        self._volume_key(Key.MUTE)
+
     def handle(self, item: Msg | State) -> None:
         """Process one received message or adapter state change.
 
@@ -271,6 +321,18 @@ class Device:
         except Exception as exc:
             self._log.debug("cec: transmit failed: %s: %s", msg, exc)
 
+    def _volume_key(self, key: Key) -> None:
+        with self._lock:
+            s = self._state
+            audio = self._audio_system
+        target = self._volume_target
+        if target is VolumeTarget.AUDIO_SYSTEM or (target is VolumeTarget.AUTO and audio):
+            dest = LogicalAddr.AUDIO_SYSTEM
+        else:
+            dest = LogicalAddr.TV
+        self._send(Msg.new(s.logical, dest, Opcode.USER_CONTROL_PRESSED, key))
+        self._send(Msg.new(s.logical, dest, Opcode.USER_CONTROL_RELEASED))
+
     def _set_active(self, active: bool) -> None:
         with self._lock:
             changed = self._active != active
@@ -284,8 +346,14 @@ class Device:
             was_connected = self._connected
             self._connected = s.phys != INVALID_PHYS_ADDR and s.logical != LogicalAddr.UNREGISTERED
             now_connected = self._connected
+            if s.phys == INVALID_PHYS_ADDR:
+                self._audio_system = False  # unplugged: whatever was on the bus may be gone
         self._log.info("cec: adapter state phys=%s logical=%d", s.phys, s.logical)
         if now_connected and not was_connected:
+            # Ask the audio system, if there is one, to say so: its reply (or
+            # anything else it sends) marks it present. Transmit results are
+            # asynchronous and filtered out, so the ack is not used.
+            self._send(Msg.new(s.logical, LogicalAddr.AUDIO_SYSTEM, Opcode.GIVE_SYSTEM_AUDIO_MODE_STATUS))
             self._emit(Event(EventKind.CONNECTED))
             if self._wake_tv:
                 self.one_touch_play()
@@ -293,6 +361,9 @@ class Device:
             self._emit(Event(EventKind.DISCONNECTED))
 
     def _on_msg(self, m: Msg) -> None:
+        if m.initiator == LogicalAddr.AUDIO_SYSTEM:
+            with self._lock:
+                self._audio_system = True
         if m.opcode is None:
             return
         with self._lock:
@@ -400,5 +471,6 @@ _IGNORED = frozenset(
         Opcode.GIVE_DEVICE_VENDOR_ID,
         Opcode.GET_CEC_VERSION,
         Opcode.GIVE_FEATURES,
+        Opcode.SYSTEM_AUDIO_MODE_STATUS,  # the reply to our <Give System Audio Mode Status>
     }
 )
