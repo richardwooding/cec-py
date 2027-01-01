@@ -533,7 +533,11 @@ def test_read_phys_addr_unplugged_is_invalid() -> None:
         assert read_phys_addr(PLAYBACK_PATH) == INVALID_PHYS_ADDR
     finally:
         ensure_plugged()
-    assert read_phys_addr(PLAYBACK_PATH) == PLAYBACK_PHYS
+    # Plugging back in takes effect asynchronously: wait for the address.
+    deadline = time.monotonic() + CLAIM_TIMEOUT
+    while read_phys_addr(PLAYBACK_PATH) != PLAYBACK_PHYS:
+        assert time.monotonic() < deadline, "playback node did not get its address back"
+        time.sleep(0.02)
 
 
 @needs_hotplug
