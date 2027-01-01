@@ -32,6 +32,34 @@ _SUPPORTED: bool = sys.platform == "linux"  # a variable, so type checkers keep 
 _POLL_ERR = select.POLLERR | select.POLLHUP | select.POLLNVAL
 
 
+def read_phys_addr(path: str) -> PhysAddr:
+    """Read a CEC device's physical address without opening it as an :class:`Adapter`.
+
+    Nothing is claimed, nothing is sent on the bus and the mode is not
+    changed: the device is opened read-only, asked for its physical address
+    and closed. The result is :data:`INVALID_PHYS_ADDR` (f.f.f.f) when no TV
+    is connected to that HDMI port, so on a board with several ports (a
+    Raspberry Pi 4 has ``/dev/cec0`` and ``/dev/cec1``) it tells which one
+    the TV is on.
+
+    Raises :class:`UnsupportedPlatformError` on platforms other than Linux,
+    :class:`OSError` if the device cannot be opened (``FileNotFoundError``,
+    ``PermissionError``...), and :class:`CECError` if the ioctl fails.
+    """
+    if not _SUPPORTED:
+        raise UnsupportedPlatformError("cec: only supported on Linux")
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        buf = bytearray(_abi.CEC_PHYS_ADDR.size)
+        try:
+            _ioctl(fd, _abi.CEC_ADAP_G_PHYS_ADDR, buf)
+        except OSError as exc:
+            raise CECError(f"cec: read physical address: {exc}") from exc
+        return PhysAddr(_abi.CEC_PHYS_ADDR.unpack(buf)[0])
+    finally:
+        os.close(fd)
+
+
 class Adapter:
     """A Linux CEC adapter configured as a playback device; implements :class:`Transport`.
 

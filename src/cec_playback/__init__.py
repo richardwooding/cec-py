@@ -26,12 +26,15 @@ beyond the volume keys, and no bus scanning.
         dev = Device(ad, wake_tv=True, on_event=on_event)  # the OSD name comes from the adapter
         dev.run(threading.Event())  # blocks; set the event from another thread to stop
 
-On other platforms :class:`Adapter` raises :class:`UnsupportedPlatformError`;
-the message types and :class:`Device` (with your own :class:`Transport`) still
-work, e.g. in tests.
+:func:`read_phys_addr` reads a CEC device's physical address without claiming
+anything, to find which HDMI port the TV is connected to.
+
+On other platforms :class:`Adapter` and :func:`read_phys_addr` raise
+:class:`UnsupportedPlatformError`; the message types and :class:`Device` (with
+your own :class:`Transport`) still work, e.g. in tests.
 """
 
-from ._adapter import Adapter
+from ._adapter import Adapter, read_phys_addr
 from ._device import Device, Event, EventHandler, EventKind, State, Transport, VolumeTarget
 from ._keys import Key
 from ._msg import (
@@ -69,6 +72,7 @@ __all__ = [
     "Transport",
     "UnsupportedPlatformError",
     "VolumeTarget",
+    "read_phys_addr",
 ]
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"

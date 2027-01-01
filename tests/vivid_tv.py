@@ -9,6 +9,7 @@ tests exercise them a second time, from the other end of the bus.
 
 from __future__ import annotations
 
+import errno
 import os
 import select
 import struct
@@ -278,7 +279,13 @@ def configure_playback(
                 return
             if time.monotonic() > deadline:
                 raise Timeout(f"{path}: could not claim logical address {want}")
-            ioctl(fd, abi.CEC_ADAP_S_LOG_ADDRS, abi.empty_log_addrs())
-            ioctl(fd, abi.CEC_ADAP_S_LOG_ADDRS, bytearray(config))
+            try:
+                ioctl(fd, abi.CEC_ADAP_S_LOG_ADDRS, abi.empty_log_addrs())
+                ioctl(fd, abi.CEC_ADAP_S_LOG_ADDRS, bytearray(config))
+            except OSError as exc:
+                # EBUSY: the kernel is still claiming, e.g. right after a replug.
+                if exc.errno != errno.EBUSY:
+                    raise
+                time.sleep(0.05)
     finally:
         os.close(fd)

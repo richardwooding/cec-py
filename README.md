@@ -98,6 +98,30 @@ async def main() -> None:
 want the worker stopped immediately rather than when the generator is
 garbage-collected.)
 
+### Which HDMI port?
+
+A board can have more than one HDMI port, each with its own CEC device (a
+Raspberry Pi 4 has `/dev/cec0` and `/dev/cec1`). `read_phys_addr(path)`
+reads a device's physical address without claiming anything or sending on
+the bus; it is `INVALID_PHYS_ADDR` (f.f.f.f) when no TV is connected to that
+port:
+
+```python
+import glob
+from cec_playback import INVALID_PHYS_ADDR, read_phys_addr
+
+for path in sorted(glob.glob("/dev/cec*")):
+    try:
+        pa = read_phys_addr(path)
+    except OSError:
+        continue
+    if pa != INVALID_PHYS_ADDR:
+        print("the TV is on", path, "at", pa)
+```
+
+It raises `OSError` if the device can't be opened, `CECError` if the kernel
+refuses the request, and `UnsupportedPlatformError` off Linux.
+
 [`examples/remote.py`](examples/remote.py) prints the keys you press:
 
 ```sh
@@ -137,6 +161,7 @@ volume keys from a playback device, or only act on them in some modes. If
 | Name | What it is |
 | --- | --- |
 | `Adapter(path="/dev/cec0", osd_name="Linux")` | The Linux transport. `osd_name` is the name the TV shows (an empty name claims `Linux`); `Adapter.osd_name` is the name claimed, after truncation. Context manager; `close()` (safe from another thread: it wakes a blocked `receive()`), `fileno()`. Keeps the logical address an identical earlier configuration claimed. Raises `UnsupportedPlatformError` off Linux. |
+| `read_phys_addr(path)` | A CEC device's `PhysAddr`, read without claiming or sending anything; `INVALID_PHYS_ADDR` when no TV is connected to that port (see [Which HDMI port?](#which-hdmi-port)). Raises `UnsupportedPlatformError` off Linux. |
 | `Device(transport, *, osd_name=None, wake_tv, on_event, logger, volume_target="auto")` | The playback-device state machine. Takes its OSD name from the transport's `osd_name` attribute if it has one, else `osd_name`, else `Linux`. `volume_target` is a `VolumeTarget` or its value: `"auto"`, `"tv"` or `"audio_system"`. |
 | `Device.run(stop=None, *, poll_interval=0.25)` | Blocking loop until the `threading.Event` is set. |
 | `Device.events()` | Async iterator of events (runs `run()` on a worker thread). |
