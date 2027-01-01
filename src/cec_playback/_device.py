@@ -10,6 +10,7 @@ from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
 from typing import Protocol
 
+from . import _vendor as vendor
 from ._abi import DEFAULT_OSD_NAME, truncate_osd_name
 from ._keys import Key
 from ._msg import (
@@ -50,6 +51,13 @@ class Transport(Protocol):
     :class:`Device` then uses that name, so it is given in one place. It is
     optional, and not part of this Protocol, so existing transports still
     type-check.
+
+    For ``match_tv_vendor`` the transport also needs a
+    ``set_vendor_id(vendor_id: int) -> None`` method, as
+    :meth:`~cec_playback.Adapter.set_vendor_id`: it re-claims the logical
+    address with that vendor ID, reporting the address dropping and coming
+    back as state changes from :meth:`receive`. Also optional; without it
+    the option only logs a warning.
     """
 
     def receive(self, timeout: float | None) -> Msg | State | None:
@@ -143,6 +151,16 @@ class Device:
     or its string value): ``"auto"`` (the default) sends them to the audio
     system once one has been seen on the bus, and to the TV until then;
     ``"tv"`` and ``"audio_system"`` always send them there.
+
+    ``match_tv_vendor`` (off by default) makes the device claim the TV's
+    vendor ID once the TV reports it, for an LG, Panasonic, Toshiba or
+    Philips TV. Some of these only start their vendor handshakes (LG
+    SimpLink, Panasonic's extra remote buttons) with a device of their own
+    brand; libcec imitates them the same way. The transport must have a
+    ``set_vendor_id`` method, as :class:`~cec_playback.Adapter` does: it
+    drops and re-claims the logical address, which the device does not
+    report as a disconnect. See "TV brands" in the README and
+    :attr:`tv_vendor_id`.
     """
 
     def __init__(
@@ -154,10 +172,12 @@ class Device:
         on_event: EventHandler | None = None,
         logger: logging.Logger | None = None,
         volume_target: VolumeTarget | str = VolumeTarget.AUTO,
+        match_tv_vendor: bool = False,
     ) -> None:
         self._t = transport
         self._wake_tv = wake_tv
         self._volume_target = VolumeTarget(volume_target)
+        self._match_tv_vendor = match_tv_vendor
         self._log = logger or _log
         self._osd_name = _resolve_osd_name(transport, osd_name, self._log)
         self._handlers: list[EventHandler] = [on_event] if on_event is not None else []
@@ -169,6 +189,13 @@ class Device:
         self._key_held = False
         self._connected = False
         self._audio_system = False
+        # The TV's vendor ID: set from a <Device Vendor ID> from logical
+        # address 0, cleared on disconnect.
+        self._tv_vendor: int | None = None
+        # The vendor ID last claimed through set_vendor_id, and whether that
+        # re-claim is under way (see match_tv_vendor).
+        self._own_vendor: int | None = None
+        self._reclaiming = False
 
     # -- public API -------------------------------------------------------
 
@@ -204,6 +231,22 @@ class Device:
         """
         with self._lock:
             return self._audio_system
+
+    @property
+    def tv_vendor_id(self) -> int | None:
+        """The TV's vendor ID once the TV has reported it with <Device Vendor ID>, else None.
+
+        Compare it with :data:`~cec_playback.VENDOR_SAMSUNG` and the other
+        ``VENDOR_*`` constants. The device asks the TV for it each time it
+        connects, and forgets it on disconnect.
+        """
+        with self._lock:
+            return self._tv_vendor
+
+    @property
+    def match_tv_vendor(self) -> bool:
+        """The ``match_tv_vendor`` option."""
+        return self._match_tv_vendor
 
     def run(self, stop: threading.Event | None = None, *, poll_interval: float = 0.25) -> None:
         """Process messages until ``stop`` is set (forever if None).
@@ -344,16 +387,35 @@ class Device:
         with self._lock:
             self._state = s
             was_connected = self._connected
-            self._connected = s.phys != INVALID_PHYS_ADDR and s.logical != LogicalAddr.UNREGISTERED
-            now_connected = self._connected
-            if s.phys == INVALID_PHYS_ADDR:
-                self._audio_system = False  # unplugged: whatever was on the bus may be gone
+            now_connected = s.phys != INVALID_PHYS_ADDR and s.logical != LogicalAddr.UNREGISTERED
+            if self._reclaiming and s.phys != INVALID_PHYS_ADDR:
+                # set_vendor_id is re-claiming the logical address: the link
+                # is still up, so report nothing and keep what is known about
+                # the bus. The re-claim is over once an address is claimed again.
+                self._reclaiming = not now_connected
+                reclaiming: bool | None = self._reclaiming
+            else:
+                reclaiming = None
+                self._reclaiming = False
+                self._connected = now_connected
+                if s.phys == INVALID_PHYS_ADDR:
+                    self._audio_system = False  # unplugged: whatever was on the bus may be gone
+                if not now_connected:
+                    self._tv_vendor = None
+        if reclaiming is not None:
+            self._log.info(
+                "cec: adapter state phys=%s logical=%d reclaiming=%s", s.phys, s.logical, reclaiming
+            )
+            return
         self._log.info("cec: adapter state phys=%s logical=%d", s.phys, s.logical)
         if now_connected and not was_connected:
             # Ask the audio system, if there is one, to say so: its reply (or
             # anything else it sends) marks it present. Transmit results are
             # asynchronous and filtered out, so the ack is not used.
             self._send(Msg.new(s.logical, LogicalAddr.AUDIO_SYSTEM, Opcode.GIVE_SYSTEM_AUDIO_MODE_STATUS))
+            # Ask the TV for its vendor ID, for the TV-brand quirks (see
+            # _vendor.py). Its <Device Vendor ID> reply is handled in _on_msg.
+            self._send(Msg.new(s.logical, LogicalAddr.TV, Opcode.GIVE_DEVICE_VENDOR_ID))
             self._emit(Event(EventKind.CONNECTED))
             if self._wake_tv:
                 self.one_touch_play()
@@ -371,24 +433,27 @@ class Device:
         me = s.logical
         op = m.opcode
 
-        if op == Opcode.USER_CONTROL_PRESSED:
+        # Samsung TVs (Anynet+) send some remote buttons, Return among them,
+        # as <Vendor Remote Button Down/Up> with a key code in place of <User
+        # Control Pressed/Released>; libcec reads them the same way.
+        if op in (Opcode.USER_CONTROL_PRESSED, Opcode.VENDOR_REMOTE_BUTTON_DOWN):
             if not m.operands:
                 return
-            key = Key(m.operands[0])
-            with self._lock:
-                prev, prev_held = self._last_key, self._key_held
-                self._last_key, self._key_held = key, True
-            if prev_held and prev is not None and prev != key:
-                # A different key without a release in between: release the old one.
-                self._emit(Event(EventKind.KEY, prev, pressed=False))
-            self._emit(Event(EventKind.KEY, key, pressed=True))
+            self._key_down(Key(m.operands[0]))
 
-        elif op == Opcode.USER_CONTROL_RELEASED:
-            with self._lock:
-                last, held = self._last_key, self._key_held
-                self._key_held = False
-            if held and last is not None:
-                self._emit(Event(EventKind.KEY, last, pressed=False))
+        elif op in (Opcode.USER_CONTROL_RELEASED, Opcode.VENDOR_REMOTE_BUTTON_UP):
+            self._key_up()
+
+        elif op == Opcode.VENDOR_COMMAND_WITH_ID:
+            self._vendor_command_with_id(m, s)
+
+        elif op == Opcode.VENDOR_COMMAND:
+            self._vendor_command(m, s)
+
+        elif op == Opcode.DEVICE_VENDOR_ID:
+            v = vendor.vendor_from(m.operands)
+            if v is not None and m.initiator == LogicalAddr.TV:
+                self._on_tv_vendor(v)
 
         elif op == Opcode.GIVE_OSD_NAME:
             self._send(Msg(me, m.initiator, Opcode.SET_OSD_NAME, self._osd_name))
@@ -434,6 +499,128 @@ class Device:
         elif not m.broadcast and m.destination == me:
             self._send(Msg.new(me, m.initiator, Opcode.FEATURE_ABORT, op, AbortReason.UNRECOGNIZED))
 
+    def _key_down(self, k: Key) -> None:
+        """Report a key press: from <User Control Pressed>, a Samsung <Vendor Remote Button Down>
+        or a Toshiba vendor command."""
+        with self._lock:
+            prev, prev_held = self._last_key, self._key_held
+            # A Philips TV repeats <User Control Pressed> with no release
+            # while a key is held, and some keys (Info) keep repeating after
+            # one press. Like libcec's PHCommandHandler, release and press
+            # again for the keys that may be held, and drop the repeat of any other.
+            repeat = prev_held and prev == k and self._tv_vendor == vendor.VENDOR_PHILIPS
+            if repeat and not vendor.philips_repeatable(k):
+                return
+            self._last_key, self._key_held = k, True
+        if prev_held and prev is not None and (prev != k or repeat):
+            # A different key (or a Philips repeat) without a release in
+            # between: release the old one.
+            self._emit(Event(EventKind.KEY, prev, pressed=False))
+        self._emit(Event(EventKind.KEY, k, pressed=True))
+
+    def _key_up(self) -> None:
+        """Report the release of the key held, if any."""
+        with self._lock:
+            last, held = self._last_key, self._key_held
+            self._key_held = False
+        if held and last is not None:
+            self._emit(Event(EventKind.KEY, last, pressed=False))
+
+    def _vendor_command_with_id(self, m: Msg, s: State) -> None:
+        """Handle <Vendor Command With ID>."""
+        v = vendor.vendor_from(m.operands)
+        if v is None or len(m.operands) < 4:
+            return
+        ops = m.operands[3:]
+        if v == vendor.VENDOR_TOSHIBA:
+            # The message names its vendor, so this needs no TV-vendor check.
+            if ops[0] == vendor.TOSHIBA_KEY_PRESSED and len(ops) == 2 and ops[1] == vendor.TOSHIBA_TOP_MENU:
+                self._key_down(Key.TOP_MENU)
+            elif ops[0] == vendor.TOSHIBA_KEY_PRESSED and len(ops) == 2 and ops[1] == vendor.TOSHIBA_DVD_MENU:
+                self._key_down(Key.DVD_MENU)
+            elif ops[0] == vendor.TOSHIBA_KEY_RELEASED:
+                self._key_up()
+        elif (
+            v == vendor.VENDOR_PANASONIC
+            and m.initiator == LogicalAddr.TV
+            and m.broadcast
+            and self.tv_vendor_id == vendor.VENDOR_PANASONIC
+            and len(ops) >= 2
+            and ops[0] == vendor.PANASONIC_POWER_CHANGE
+            and ops[1] == vendor.PANASONIC_POWERED_UP
+        ):
+            # The TV broadcasts 20 00 once it has powered up; libcec answers
+            # with the capabilities and a fresh <Active Source> if it is the
+            # active source, so the TV switches to it.
+            self._send(Msg(s.logical, LogicalAddr.TV, Opcode.VENDOR_COMMAND, vendor.PANASONIC_CAPABILITIES))
+            self._reannounce_if_active(s)
+
+    def _vendor_command(self, m: Msg, s: State) -> None:
+        """Handle <Vendor Command>, which carries no vendor ID: it is read by the TV's vendor."""
+        if m.initiator != LogicalAddr.TV:
+            return
+        ops = m.operands
+        v = self.tv_vendor_id
+        if v is None or not ops:
+            return
+        me = s.logical
+        direct = m.destination == me
+        if v == vendor.VENDOR_LG:
+            if direct and len(ops) == 1 and ops[0] == vendor.LG_INIT:
+                # The TV starts SimpLink when it powers on.
+                ack = bytes([vendor.LG_ACK_INIT, vendor.LG_TYPE_HDD_RECORDER])
+                self._send(Msg(me, LogicalAddr.TV, Opcode.VENDOR_COMMAND, ack))
+            elif direct and len(ops) == 2 and ops[0] == vendor.LG_CONNECT_REQUEST:
+                mode = bytes([vendor.LG_SET_DEVICE_MODE, vendor.LG_DEVICE_TYPE_RECORDER])
+                self._send(Msg(me, LogicalAddr.TV, Opcode.VENDOR_COMMAND, mode))
+            elif len(ops) == 2 and ops[0] == vendor.LG_POWER_ON:
+                # The TV powers on the source it wants to show: become it.
+                # libcec waits 3 s for the TV to switch inputs first; this
+                # answers at once.
+                self._set_active(True)
+                self._send(Msg(me, LogicalAddr.BROADCAST, Opcode.ACTIVE_SOURCE, s.phys.to_operands()))
+            elif (
+                direct
+                and len(ops) == 1
+                and ops[0] in (vendor.LG_REQUEST_RECONNECT, vendor.LG_REQUEST_POWER_STATUS)
+            ):
+                self._send(Msg.new(me, LogicalAddr.TV, Opcode.REPORT_POWER_STATUS, PowerStatus.ON))
+        elif v == vendor.VENDOR_PANASONIC and direct and len(ops) == 3 and ops[0] == 0x10 and ops[1] == 0x01:
+            self._send(Msg(me, LogicalAddr.TV, Opcode.VENDOR_COMMAND, vendor.PANASONIC_CAPABILITIES))
+            self._reannounce_if_active(s)
+
+    def _reannounce_if_active(self, s: State) -> None:
+        """Broadcast <Active Source> if this device is it."""
+        if self.active:
+            self._send(Msg(s.logical, LogicalAddr.BROADCAST, Opcode.ACTIVE_SOURCE, s.phys.to_operands()))
+
+    def _on_tv_vendor(self, v: int) -> None:
+        """Record the TV's vendor ID and, with match_tv_vendor, re-claim the logical address with it."""
+        with self._lock:
+            self._tv_vendor = v
+            match = self._match_tv_vendor and vendor.imitated_vendor(v) and self._own_vendor != v
+        self._log.info("cec: TV vendor %s", vendor.vendor_name(v))
+        if not match:
+            return
+        set_vendor_id = getattr(self._t, "set_vendor_id", None)
+        if not callable(set_vendor_id):
+            self._log.warning("cec: match_tv_vendor is set but the transport has no set_vendor_id method")
+            return
+        # The re-claim drops the logical address and claims it again; the
+        # state changes it causes are not reported as a disconnect.
+        with self._lock:
+            self._reclaiming = True
+        try:
+            set_vendor_id(v)
+        except Exception as exc:
+            with self._lock:
+                self._reclaiming = False
+            self._log.warning("cec: could not claim the TV's vendor ID %s: %s", vendor.vendor_name(v), exc)
+            return
+        with self._lock:
+            self._own_vendor = v
+        self._log.info("cec: claimed the TV's vendor ID %s", vendor.vendor_name(v))
+
 
 def _resolve_osd_name(transport: object, opt: str | None, log: logging.Logger) -> bytes:
     """The transport's OSD name if it has one (that is what the TV sees), else ``opt``, else the default."""
@@ -455,7 +642,6 @@ _IGNORED = frozenset(
         Opcode.ABORT,
         Opcode.REPORT_POWER_STATUS,
         Opcode.REPORT_PHYSICAL_ADDR,
-        Opcode.DEVICE_VENDOR_ID,
         Opcode.CEC_VERSION,
         Opcode.SET_OSD_NAME,
         Opcode.MENU_STATUS,
@@ -463,10 +649,6 @@ _IGNORED = frozenset(
         Opcode.IMAGE_VIEW_ON,
         Opcode.TEXT_VIEW_ON,
         Opcode.REPORT_FEATURES,
-        Opcode.VENDOR_COMMAND,
-        Opcode.VENDOR_COMMAND_WITH_ID,
-        Opcode.VENDOR_REMOTE_BUTTON_DOWN,
-        Opcode.VENDOR_REMOTE_BUTTON_UP,
         Opcode.GIVE_PHYSICAL_ADDR,
         Opcode.GIVE_DEVICE_VENDOR_ID,
         Opcode.GET_CEC_VERSION,

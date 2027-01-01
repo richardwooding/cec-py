@@ -38,6 +38,10 @@ import pytest
 
 from cec_playback import (
     INVALID_PHYS_ADDR,
+    VENDOR_LG,
+    VENDOR_PANASONIC,
+    VENDOR_SAMSUNG,
+    VENDOR_TOSHIBA,
     AbortReason,
     Adapter,
     CECError,
@@ -505,6 +509,191 @@ def test_read_phys_addr_without_claiming() -> None:
     assert pa == PLAYBACK_PHYS
     assert str(pa) == "1.0.0.0"
     assert log_addr_mask(PLAYBACK_PATH) == 0  # nothing claimed
+
+
+# -- TV brands -------------------------------------------------------------------
+# The TV emulator claims its address with a vendor ID, so the kernel on the
+# TV's adapter answers the Device's <Give Device Vendor ID> with it.
+
+CAPS = bytes([0x10, 0x02, 0xFF, 0xFF, 0x00, 0x05, 0x05, 0x45, 0x55, 0x5C, 0x58, 0x32])
+
+
+@contextlib.contextmanager
+def vendor_tv(vendor_id: int) -> Iterator[TV]:
+    """The TV claimed with ``vendor_id``.
+
+    Afterwards it claims again with none, so later tests find a plain TV.
+    """
+    ensure_plugged()
+    t = TV(TV_PATH, vendor_id=vendor_id)
+    try:
+        configure_playback(PLAYBACK_PATH, OSD_NAME, ME)
+        t.drain(0.05)
+        yield t
+    finally:
+        t.close()
+        TV(TV_PATH).close()
+
+
+@contextlib.contextmanager
+def running(**kwargs: object) -> Iterator[Playback]:
+    pb = start_playback(OSD_NAME, **kwargs)
+    try:
+        pb.events.expect(EventKind.CONNECTED, CLAIM_TIMEOUT)
+        yield pb
+    finally:
+        stop_playback(pb)
+
+
+def wait_tv_vendor(pb: Playback, want: int) -> None:
+    """Wait until the Device has learned the TV's vendor ID."""
+    deadline = time.monotonic() + TIMEOUT
+    while (v := pb.device.tv_vendor_id) is None:
+        assert time.monotonic() < deadline, f"TV vendor not known within {TIMEOUT}s"
+        time.sleep(0.02)
+    assert v == want, f"tv_vendor_id = {v:#x}, want {want:#x}"
+
+
+def sync(tv: TV, la: int = ME) -> None:
+    """A round trip to the playback device: everything it was sent before has been handled."""
+    tv.send(Opcode.GIVE_DEVICE_POWER_STATUS, to=la)
+    tv.expect(
+        lambda m: m.initiator == la and m.opcode == Opcode.REPORT_POWER_STATUS,
+        what="Report Power Status (sync)",
+    )
+
+
+def test_tv_vendor_id_learned() -> None:
+    with vendor_tv(VENDOR_LG) as tv, running() as pb:
+        wait_tv_vendor(pb, VENDOR_LG)
+        sync(tv)
+
+
+def test_tv_vendor_id_unknown_without_one(tv: TV, playback: Playback) -> None:
+    # With no vendor ID the TV's kernel feature-aborts the query. The query
+    # and the Feature Abort are both done by the time a second round trip completes.
+    sync(tv)
+    sync(tv)
+    assert playback.device.tv_vendor_id is None
+
+
+def test_toshiba_keys() -> None:
+    with vendor_tv(VENDOR_TOSHIBA) as tv, running() as pb:
+        for code, key in [(0x10, Key.TOP_MENU), (0x11, Key.DVD_MENU)]:
+            tv.send(Opcode.VENDOR_COMMAND_WITH_ID, 0x00, 0x00, 0x39, 0x44, code)
+            pb.events.expect(EventKind.KEY, key=key, pressed=True)
+            tv.send(Opcode.VENDOR_COMMAND_WITH_ID, 0x00, 0x00, 0x39, 0x45)
+            pb.events.expect(EventKind.KEY, key=key, pressed=False)
+
+
+def test_lg_simplink() -> None:
+    with vendor_tv(VENDOR_LG) as tv, running() as pb:
+        wait_tv_vendor(pb, VENDOR_LG)
+        tv.send(Opcode.VENDOR_COMMAND, 0x01)
+        tv.expect(
+            from_me(Opcode.VENDOR_COMMAND, bytes([0x02, 0x05]), LogicalAddr.TV), what="SimpLink init ack"
+        )
+        tv.send(Opcode.VENDOR_COMMAND, 0x04, 0x01)
+        tv.expect(
+            from_me(Opcode.VENDOR_COMMAND, bytes([0x05, 0x01]), LogicalAddr.TV), what="SimpLink device mode"
+        )
+        tv.send(Opcode.VENDOR_COMMAND, 0x03, 0x00)
+        tv.expect(
+            from_me(Opcode.ACTIVE_SOURCE, PLAYBACK_PHYS.to_operands(), LogicalAddr.BROADCAST),
+            what="Active Source after power on",
+        )
+        pb.events.expect(EventKind.ACTIVE_SOURCE)
+
+
+def test_panasonic_capabilities() -> None:
+    with vendor_tv(VENDOR_PANASONIC) as tv, running() as pb:
+        wait_tv_vendor(pb, VENDOR_PANASONIC)
+        tv.send(Opcode.VENDOR_COMMAND, 0x10, 0x01, 0x05)
+        tv.expect(from_me(Opcode.VENDOR_COMMAND, CAPS, LogicalAddr.TV), what="Panasonic capabilities")
+        tv.send(Opcode.VENDOR_COMMAND_WITH_ID, 0x00, 0x80, 0x45, 0x20, 0x00, to=LogicalAddr.BROADCAST)
+        tv.expect(
+            from_me(Opcode.VENDOR_COMMAND, CAPS, LogicalAddr.TV), what="Panasonic capabilities after power-up"
+        )
+
+
+def test_vendor_commands_ignored_for_other_tvs() -> None:
+    # With a TV of another brand the same vendor commands get no answer.
+    with vendor_tv(VENDOR_SAMSUNG) as tv, running() as pb:
+        wait_tv_vendor(pb, VENDOR_SAMSUNG)
+        tv.send(Opcode.VENDOR_COMMAND, 0x01)
+        tv.send(Opcode.VENDOR_COMMAND, 0x10, 0x01, 0x05)
+        tv.send(Opcode.GIVE_DEVICE_POWER_STATUS)
+        answered: list[Msg] = []
+
+        def pred(m: Msg) -> bool:
+            if from_me(Opcode.VENDOR_COMMAND)(m) or from_me(Opcode.FEATURE_ABORT)(m):
+                answered.append(m)
+            return from_me(Opcode.REPORT_POWER_STATUS)(m)
+
+        tv.expect(pred, what="Report Power Status (sync)")
+        assert not answered, f"answered a vendor command for a Samsung TV: {answered}"
+
+
+def playback_log_addrs_now() -> abi.LogAddrs:
+    """The playback adapter's configuration, read through a second file handle."""
+    fd = os.open(PLAYBACK_PATH, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        la = abi.empty_log_addrs()
+        ioctl(fd, abi.CEC_ADAP_G_LOG_ADDRS, la)
+        return abi.parse_log_addrs(la)
+    finally:
+        os.close(fd)
+
+
+def test_match_tv_vendor_reclaims() -> None:
+    # The playback adapter re-claims its address with the TV's vendor ID,
+    # which the kernel then broadcasts, without the Device reporting a disconnect.
+    try:
+        with vendor_tv(VENDOR_LG) as tv, running(match_tv_vendor=True) as pb:
+            # vivid may hand out the next playback address (8) on a claim made
+            # right after 4 was dropped.
+            lg = bytes([0x00, 0xE0, 0x91])
+            m = tv.expect(
+                lambda m: (
+                    m.initiator != LogicalAddr.TV
+                    and m.destination == LogicalAddr.BROADCAST
+                    and m.opcode == Opcode.DEVICE_VENDOR_ID
+                    and m.operands == lg
+                ),
+                what="Device Vendor ID from the playback device",
+            )
+            la = playback_log_addrs_now()
+            assert la.vendor_id == VENDOR_LG
+            assert la.num_log_addrs == 1
+            assert la.log_addr[0] == m.initiator
+            # The Device carries on at its (possibly new) address.
+            deadline = time.monotonic() + TIMEOUT
+            while pb.adapter.state().logical != m.initiator:
+                assert time.monotonic() < deadline, f"adapter state {pb.adapter.state()}"
+                time.sleep(0.02)
+            sync(tv, m.initiator)
+            pending: list[Event] = []
+            while not pb.events.q.empty():
+                pending.append(pb.events.q.get_nowait())
+            bad = [e for e in pending if e.kind in (EventKind.CONNECTED, EventKind.DISCONNECTED)]
+            assert not bad, f"re-claim reported {bad}"
+            assert pb.device.tv_vendor_id == VENDOR_LG
+            # And the LG handshake now reaches it.
+            tv.send(Opcode.VENDOR_COMMAND, 0x01, to=m.initiator)
+            tv.expect(
+                lambda r: (
+                    r.initiator == m.initiator
+                    and r.destination == LogicalAddr.TV
+                    and r.opcode == Opcode.VENDOR_COMMAND
+                    and r.operands == bytes([0x02, 0x05])
+                ),
+                what="SimpLink init ack",
+            )
+    finally:
+        # Back to logical address 4 with no vendor ID (blocking fd, EBUSY
+        # retried, re-claimed until it holds 4), like Go's restorePlayback.
+        configure_playback(PLAYBACK_PATH, OSD_NAME, ME)
+        assert playback_log_addrs_now().vendor_id == abi.CEC_VENDOR_ID_NONE
 
 
 # -- hotplug ----------------------------------------------------------------------

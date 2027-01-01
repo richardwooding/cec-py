@@ -60,6 +60,18 @@ def test_osd_name_is_truncated_and_nul_terminated() -> None:
     assert la[16:31] == b"A very long de\x00"
 
 
+def test_playback_log_addrs_vendor_id() -> None:
+    # Set for match_tv_vendor (Adapter.set_vendor_id); everything else unchanged.
+    la = abi.playback_log_addrs(b"Living room", 0x00E091)
+    assert la[8:12] == (0x00E091).to_bytes(4, sys.byteorder)
+    plain = abi.playback_log_addrs(b"Living room")
+    assert la[:8] == plain[:8]
+    assert la[12:] == plain[12:]
+    assert abi.parse_log_addrs(la).vendor_id == 0x00E091
+    assert abi.parse_log_addrs(plain).vendor_id == abi.CEC_VENDOR_ID_NONE
+    assert not abi.same_log_addrs_config(la, plain)
+
+
 def test_truncate_osd_name_on_character_boundary() -> None:
     assert abi.truncate_osd_name("Living room") == b"Living room"
     assert abi.truncate_osd_name("A very long device name") == b"A very long de"

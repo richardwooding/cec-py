@@ -11,6 +11,38 @@ break the API).
 
 ### Added
 
+- TV brands, a port of the Go library's v0.1.5 and v0.1.6 (see "TV brands"
+  in the README):
+  - Samsung: `<Vendor Remote Button Down/Up>`, which a Samsung (Anynet+)
+    sends for some buttons, Return among them, now arrive as key presses
+    and releases, as libcec reads them, instead of being ignored.
+  - The `Device` sends `<Give Device Vendor ID>` to the TV on each connect,
+    right after the audio-system query, and `Device.tv_vendor_id` reports
+    the answer (`None` until then, and again after a disconnect). New
+    constants `VENDOR_SAMSUNG`, `VENDOR_TOSHIBA`, `VENDOR_PHILIPS`,
+    `VENDOR_LG` and `VENDOR_PANASONIC`.
+  - Toshiba: the Top Menu and DVD Menu buttons, sent as `<Vendor Command
+    With ID>`, arrive as `Key.TOP_MENU` and `Key.DVD_MENU`: new aliases of
+    `Key.MEDIA_TOP_MENU` and `Key.MEDIA_CONTEXT_MENU` (libcec's names);
+    `str()` still gives `"MediaTopMenu"` and `"MediaContextMenu"`.
+  - Philips: while a key is held the TV repeats its press without a
+    release. For navigation, number, colour and Exit keys a repeat is now a
+    release and a new press; repeats of other keys are dropped. Only when
+    the TV reports Philips.
+  - LG: the device answers the SimpLink handshake (init, connect, power
+    status) and becomes the active source when the TV powers it on. Only
+    when the TV reports LG.
+  - Panasonic: the device answers the TV's request, and its power-up
+    broadcast, with the capabilities that enable more remote buttons. Only
+    when the TV reports Panasonic.
+  - `Device(match_tv_vendor=True)` (off by default) claims the TV's vendor
+    ID for an LG, Panasonic, Toshiba or Philips TV, which some need before
+    they start their handshakes, through the new `Adapter.set_vendor_id`.
+    The re-claim is not reported as a disconnect or a new connect.
+  - These follow libcec's vendor handlers. Samsung is the only brand tried
+    on a real TV, with the Go library; this port is tested against vivid
+    only.
+
 - `read_phys_addr(path)`: a CEC device's physical address, read without
   opening it as an `Adapter`. It opens the device read-only, issues
   `CEC_ADAP_G_PHYS_ADDR` and closes it; nothing is claimed, nothing is sent
