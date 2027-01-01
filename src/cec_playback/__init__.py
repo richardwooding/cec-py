@@ -8,8 +8,11 @@ A :class:`Device` claims a playback logical address and handles what a media
 player needs: remote-control keys as press and release events, One Touch Play,
 TV standby, active-source tracking, connect/disconnect, volume keys
 (:meth:`Device.volume_up`, :meth:`Device.volume_down`, :meth:`Device.mute`,
-sent to the audio system if one is on the bus, else the TV), and answering
-the TV's OSD name, power status and menu status queries. It is not a full
+sent to the audio system if one is on the bus, else the TV), answering
+the TV's OSD name, power status and menu status queries, and some TV brands'
+vendor-specific remote keys and handshakes (Samsung, Toshiba, Philips, LG and
+Panasonic, following libcec; see :attr:`Device.tv_vendor_id`, the
+``VENDOR_*`` constants and ``Device(match_tv_vendor=True)``). It is not a full
 libcec replacement: no recording or tuner support, no audio-system support
 beyond the volume keys, and no bus scanning.
 
@@ -50,9 +53,15 @@ from ._msg import (
     PowerStatus,
     UnsupportedPlatformError,
 )
+from ._vendor import VENDOR_LG, VENDOR_PANASONIC, VENDOR_PHILIPS, VENDOR_SAMSUNG, VENDOR_TOSHIBA
 
 __all__ = [
     "INVALID_PHYS_ADDR",
+    "VENDOR_LG",
+    "VENDOR_PANASONIC",
+    "VENDOR_PHILIPS",
+    "VENDOR_SAMSUNG",
+    "VENDOR_TOSHIBA",
     "AbortReason",
     "Adapter",
     "CECError",

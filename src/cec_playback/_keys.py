@@ -14,6 +14,10 @@ class Key(enum.IntEnum):
 
     ``str(key)`` is the key's name from the CEC specification (``"RootMenu"``,
     ``"7"``, ``"Back"``), matching the Go library's ``Key.String``.
+
+    ``TOP_MENU`` and ``DVD_MENU`` are aliases of ``MEDIA_TOP_MENU`` and
+    ``MEDIA_CONTEXT_MENU`` (libcec's names, used for Toshiba's vendor keys);
+    iterating the enum skips them.
     """
 
     SELECT = 0x00
@@ -105,6 +109,13 @@ class Key(enum.IntEnum):
     F5 = 0x75
     DATA = 0x76
     BACK = 0x91  # CEC 2.0 "Return"
+
+    # libcec's names for 0x10 and 0x11, as aliases: a Toshiba TV sends these
+    # two buttons as vendor commands (see "TV brands" in the README). They
+    # arrive as MEDIA_TOP_MENU and MEDIA_CONTEXT_MENU (Key.TOP_MENU is
+    # Key.MEDIA_TOP_MENU), named "MediaTopMenu" and "MediaContextMenu".
+    TOP_MENU = 0x10
+    DVD_MENU = 0x11
 
     @classmethod
     def _missing_(cls, value: object) -> Key | None:

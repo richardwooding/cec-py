@@ -106,6 +106,7 @@ class LogAddrs:
 
     log_addr: bytes
     num_log_addrs: int
+    vendor_id: int = CEC_VENDOR_ID_NONE
 
     @property
     def primary(self) -> int | None:
@@ -120,15 +121,15 @@ def empty_log_addrs() -> bytearray:
     return bytearray(CEC_LOG_ADDRS.size)
 
 
-def playback_log_addrs(osd_name: bytes) -> bytearray:
-    """A struct cec_log_addrs asking the kernel to claim one playback address."""
+def playback_log_addrs(osd_name: bytes, vendor_id: int = CEC_VENDOR_ID_NONE) -> bytearray:
+    """A struct cec_log_addrs asking the kernel to claim one playback address with ``vendor_id``."""
     return bytearray(
         CEC_LOG_ADDRS.pack(
             bytes([CEC_LOG_ADDR_INVALID] * MAX_LOG_ADDRS),
             0,
             CEC_OP_CEC_VERSION_1_4,
             1,
-            CEC_VENDOR_ID_NONE,
+            vendor_id,
             CEC_LOG_ADDRS_FL_ALLOW_UNREG_FALLBACK,
             osd_name[:OSD_NAME_MAX],  # struct pads with NULs to 15 bytes
             bytes([CEC_OP_PRIM_DEVTYPE_PLAYBACK, 0, 0, 0]),
@@ -163,7 +164,7 @@ def same_log_addrs_config(cur: bytes | bytearray, want: bytes | bytearray) -> bo
 
 def parse_log_addrs(buf: bytes | bytearray) -> LogAddrs:
     fields = CEC_LOG_ADDRS.unpack(buf)
-    return LogAddrs(log_addr=fields[0], num_log_addrs=fields[3])
+    return LogAddrs(log_addr=fields[0], num_log_addrs=fields[3], vendor_id=fields[4])
 
 
 def transmit_msg(msg: Msg) -> bytearray:

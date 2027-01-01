@@ -42,8 +42,14 @@ CEC_OP_ALL_DEVTYPE_AUDIOSYSTEM = 0x08
 CEC_OP_CEC_VERSION_2_0 = 6
 
 
-def tv_log_addrs(osd_name: bytes = b"vivid TV", *, audio_system: bool = False) -> bytearray:
-    """The TV's configuration, or with ``audio_system`` an audio system's (logical address 5)."""
+def tv_log_addrs(
+    osd_name: bytes = b"vivid TV", *, audio_system: bool = False, vendor_id: int = abi.CEC_VENDOR_ID_NONE
+) -> bytearray:
+    """The TV's configuration, or with ``audio_system`` an audio system's (logical address 5).
+
+    With ``vendor_id`` the kernel broadcasts it with <Device Vendor ID> once
+    the address is claimed, and answers <Give Device Vendor ID> with it.
+    """
     if audio_system:
         prim, types, all_types = (
             CEC_OP_PRIM_DEVTYPE_AUDIOSYSTEM,
@@ -58,7 +64,7 @@ def tv_log_addrs(osd_name: bytes = b"vivid TV", *, audio_system: bool = False) -
             0,
             CEC_OP_CEC_VERSION_2_0,
             1,
-            abi.CEC_VENDOR_ID_NONE,
+            vendor_id,
             0,
             osd_name[: abi.OSD_NAME_MAX],
             bytes([prim, 0, 0, 0]),
@@ -82,11 +88,24 @@ class TV:
     soundbar, and the kernel would not claim TV and audio system together on
     one adapter (EINVAL from CEC_ADAP_S_LOG_ADDRS; ``cec-ctl --tv --audio``
     claims nothing either).
+
+    With ``vendor_id`` the TV claims its address with that vendor ID (see
+    :func:`tv_log_addrs`), for the TV-brand tests. An adapter left claimed
+    with another vendor ID is claimed afresh, so ``TV(path)`` restores a
+    TV with none.
     """
 
-    def __init__(self, path: str, *, claim_timeout: float = 10.0, audio_system: bool = False) -> None:
+    def __init__(
+        self,
+        path: str,
+        *,
+        claim_timeout: float = 10.0,
+        audio_system: bool = False,
+        vendor_id: int = abi.CEC_VENDOR_ID_NONE,
+    ) -> None:
         self.path = path
         self.audio_system = audio_system
+        self.vendor_id = vendor_id
         self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
         try:
             ioctl(
@@ -118,23 +137,44 @@ class TV:
     def _claimed(self) -> bool:
         want = [LogicalAddr.AUDIO_SYSTEM] if self.audio_system else [LogicalAddr.TV]
         la = self.log_addrs()
-        return list(la.log_addr[: la.num_log_addrs]) == want
+        return list(la.log_addr[: la.num_log_addrs]) == want and la.vendor_id == self.vendor_id
 
     def _claim(self, timeout: float) -> None:
         if self._claimed():
             return  # still configured like this from an earlier run
-        if self.log_addrs().num_log_addrs > 0:
-            ioctl(self.fd, abi.CEC_ADAP_S_LOG_ADDRS, abi.empty_log_addrs())
-        ioctl(self.fd, abi.CEC_ADAP_S_LOG_ADDRS, tv_log_addrs(audio_system=self.audio_system))
+        self._set_log_addrs()
         deadline = time.monotonic() + timeout
         while not self._claimed():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise Timeout(f"{self.path}: TV did not claim logical address 0")
+                raise Timeout(f"{self.path}: TV did not claim logical address 0 (have {self.log_addrs()})")
+            la = self.log_addrs()
+            if la.primary is not None:
+                # Claimed, but not what we asked for: right after the TV's
+                # address was dropped vivid can still answer polls for it, so
+                # the claim falls back (0 -> 14, the way a playback claim goes
+                # 4 -> 8). Claim again until it lands.
+                self._set_log_addrs()
+                continue
             # The claim finishes with a state-change event (POLLPRI); drain it and recheck.
             for _fd, revents in self._poll.poll(max(1, int(min(remaining, 0.1) * 1000))):
                 if revents & select.POLLPRI:
                     self._dqevents()
+
+    def _set_log_addrs(self) -> None:
+        """Clear the adapter's addresses and ask for ours; EBUSY (still claiming) is retried later."""
+        try:
+            if self.log_addrs().num_log_addrs > 0:
+                ioctl(self.fd, abi.CEC_ADAP_S_LOG_ADDRS, abi.empty_log_addrs())
+            ioctl(
+                self.fd,
+                abi.CEC_ADAP_S_LOG_ADDRS,
+                tv_log_addrs(audio_system=self.audio_system, vendor_id=self.vendor_id),
+            )
+        except OSError as exc:
+            if exc.errno != errno.EBUSY:
+                raise
+            time.sleep(0.05)
 
     def _dqevents(self) -> None:
         while True:

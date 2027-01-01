@@ -27,7 +27,9 @@ player needs:
 - **Remote keys:** the TV forwards its remote's buttons; you get a press and
   a release event for each, as a `Key` (`Key.SELECT`, `Key.UP`,
   `Key.ROOT_MENU`, `Key.BACK`, `Key.PLAY`…). Codes the enum does not name
-  still arrive, as `Key(0xee)`.
+  still arrive, as `Key(0xee)`. Samsung TVs send some buttons, Return among
+  them, as vendor remote buttons; those arrive as keys too, as do a few
+  other brands' quirks (see [TV brands](#tv-brands)).
 - **One Touch Play:** wake the TV and switch it to your input, on demand
   (`one_touch_play()`) or automatically when the TV is connected
   (`wake_tv=True`).
@@ -156,22 +158,62 @@ soundbar yet, and TVs and soundbars differ in what they accept: some ignore
 volume keys from a playback device, or only act on them in some modes. If
 `"auto"` picks the wrong device for your setup, set the target explicitly.
 
+## TV brands
+
+Some TVs send remote keys, or expect a handshake, in their own
+vendor-specific way. The `Device` asks the TV for its vendor ID each time
+it connects (`device.tv_vendor_id` reports it, as `VENDOR_LG`,
+`VENDOR_SAMSUNG` and so on, or `None` until the TV has said) and handles
+these, following [libcec](https://github.com/Pulse-Eight/libcec)'s vendor
+handlers, as the Go library does:
+
+| TV | What the `Device` does | Automatic? |
+| --- | --- | --- |
+| Samsung (Anynet+) | Reads `<Vendor Remote Button Down/Up>` as key presses and releases: Return arrives as `Key.BACK`. | Yes |
+| Toshiba | Reads the Top Menu and DVD Menu buttons, which arrive as vendor commands, as `Key.TOP_MENU` and `Key.DVD_MENU` (aliases of `Key.MEDIA_TOP_MENU` and `Key.MEDIA_CONTEXT_MENU`). | Yes |
+| Philips | The TV repeats a held key's press without a release, and some keys (Info) keep repeating after one press. For navigation, number, colour and Exit keys a repeat becomes a release and a new press; repeats of other keys are dropped. | Yes, when the TV reports Philips |
+| LG (SimpLink) | Answers the SimpLink handshake: init, connect and power-status requests. When the TV asks to power the device on, it becomes the active source. | When the TV reports LG; the TV may only start SimpLink with `match_tv_vendor` |
+| Panasonic | Answers the TV's request, and its power-up broadcast, with the capabilities that enable more buttons on its remote. | When the TV reports Panasonic; may need `match_tv_vendor` |
+
+`Device(match_tv_vendor=True)` (off by default) makes the device claim the
+TV's vendor ID for an LG, Panasonic, Toshiba or Philips TV, as libcec does:
+some of these only start their handshakes with a device of their own brand.
+The adapter drops and re-claims its logical address to do so
+(`Adapter.set_vendor_id`), which the `Device` doesn't report as a
+disconnect; vivid can hand out the next playback address (8 instead of 4)
+on that claim. A custom `Transport` needs a `set_vendor_id(vendor_id)`
+method for the option to work; without one the device logs a warning.
+
+Other TVs are unaffected: without the TV reporting that vendor, these
+vendor commands are ignored as before.
+
+Only Samsung has been tried with a real TV, and that was with the Go
+library. The others follow libcec's handlers, and this Python port has been
+tested only against vivid, so reports are welcome. Compared with libcec
+this is simpler: an LG power-on claims the active source at once instead of
+after 3 s, the device always reports its power as on (libcec sometimes says
+standby or "turning on" to an LG), and libcec's timers and power-state
+tracking for these brands are left out.
+
 ## API
 
 | Name | What it is |
 | --- | --- |
 | `Adapter(path="/dev/cec0", osd_name="Linux")` | The Linux transport. `osd_name` is the name the TV shows (an empty name claims `Linux`); `Adapter.osd_name` is the name claimed, after truncation. Context manager; `close()` (safe from another thread: it wakes a blocked `receive()`), `fileno()`. Keeps the logical address an identical earlier configuration claimed. Raises `UnsupportedPlatformError` off Linux. |
+| `Adapter.set_vendor_id(vendor_id)` | Re-claim the logical address with that vendor ID (for `match_tv_vendor`); does nothing if it is unchanged, retries EBUSY for up to 1 s. Raises `CECError`, or `UnsupportedPlatformError` off Linux. |
 | `read_phys_addr(path)` | A CEC device's `PhysAddr`, read without claiming or sending anything; `INVALID_PHYS_ADDR` when no TV is connected to that port (see [Which HDMI port?](#which-hdmi-port)). Raises `UnsupportedPlatformError` off Linux. |
-| `Device(transport, *, osd_name=None, wake_tv, on_event, logger, volume_target="auto")` | The playback-device state machine. Takes its OSD name from the transport's `osd_name` attribute if it has one, else `osd_name`, else `Linux`. `volume_target` is a `VolumeTarget` or its value: `"auto"`, `"tv"` or `"audio_system"`. |
+| `Device(transport, *, osd_name=None, wake_tv, on_event, logger, volume_target="auto", match_tv_vendor=False)` | The playback-device state machine. Takes its OSD name from the transport's `osd_name` attribute if it has one, else `osd_name`, else `Linux`. `volume_target` is a `VolumeTarget` or its value: `"auto"`, `"tv"` or `"audio_system"`. `match_tv_vendor`: see [TV brands](#tv-brands). |
 | `Device.run(stop=None, *, poll_interval=0.25)` | Blocking loop until the `threading.Event` is set. |
 | `Device.events()` | Async iterator of events (runs `run()` on a worker thread). |
 | `Device.one_touch_play()`, `Device.standby_tv()` | Wake and switch the TV to this input; put the TV to standby. |
 | `Device.volume_up()`, `Device.volume_down()`, `Device.mute()` | Press and release a volume key, sent to the volume target (see [Volume](#volume)). |
 | `Device.active`, `Device.state`, `Device.osd_name` | Active-source flag, last address state, effective OSD name. |
 | `Device.audio_system_present`, `Device.volume_target` | Whether an audio system has been seen on the bus since connecting; the `volume_target` option. |
+| `Device.tv_vendor_id`, `Device.match_tv_vendor` | The TV's vendor ID (`int`) once it has reported it, else `None`; the `match_tv_vendor` option. |
+| `VENDOR_SAMSUNG`, `VENDOR_TOSHIBA`, `VENDOR_PHILIPS`, `VENDOR_LG`, `VENDOR_PANASONIC` | The vendor IDs (IEEE OUIs) `tv_vendor_id` is compared with. |
 | `Device.handle(msg_or_state)` | Feed one received `Msg` or `State` (what `run()` does; useful in tests). |
 | `Event(kind, key=None, pressed=False)` | Frozen dataclass; `EventKind` is a `str` enum (`"key"`, `"standby"`…). |
-| `Transport` | `typing.Protocol`: `receive(timeout) -> Msg \| State \| None`, `transmit(msg)`, `state()`, `close()`. Optionally an `osd_name: str` attribute: the name the adapter answers `<Give OSD Name>` with. |
+| `Transport` | `typing.Protocol`: `receive(timeout) -> Msg \| State \| None`, `transmit(msg)`, `state()`, `close()`. Optionally an `osd_name: str` attribute: the name the adapter answers `<Give OSD Name>` with, and a `set_vendor_id(vendor_id)` method for `match_tv_vendor`. |
 | `Msg`, `Opcode`, `LogicalAddr`, `PhysAddr`, `Key` | Frames and the enums used in them. |
 
 Logging goes to the `cec_playback` logger (adapter state at INFO, dropped
@@ -215,8 +257,10 @@ input, and the library runs the playback device on the output, exactly as
 it would on a Raspberry Pi. The tests cover the claim and addresses, the
 TV's queries (OSD name, power status, menu status, physical address),
 remote keys, Set Stream Path / Routing Change / Active Source, standby in
-both directions, One Touch Play, Feature Abort, hotplug, `close()` from
-another thread, and the asyncio `events()` path.
+both directions, One Touch Play, Feature Abort, the TV-brand quirks (with
+the TV claiming a vendor ID, and `match_tv_vendor` re-claiming the playback
+address), hotplug, `close()` from another thread, and the asyncio
+`events()` path.
 
 They are marked `vivid` and skipped unless these are set:
 

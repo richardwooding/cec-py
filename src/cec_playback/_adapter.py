@@ -84,7 +84,9 @@ class Adapter:
         if not _SUPPORTED:
             raise UnsupportedPlatformError("cec: only supported on Linux")
         self._tx_lock = threading.Lock()
+        self._claim_lock = threading.Lock()
         self._osd_name = ""
+        self._vendor_id = _abi.CEC_VENDOR_ID_NONE
         self._close_lock = threading.Lock()
         self._fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
         # A pipe that close() writes to, so that a receive() blocked in poll()
@@ -93,7 +95,7 @@ class Adapter:
         try:
             mode = bytearray(_abi.CEC_MODE.pack(_abi.CEC_MODE_INITIATOR | _abi.CEC_MODE_FOLLOWER))
             self._ioctl_or_raise(_abi.CEC_S_MODE, mode, "set mode")
-            self._claim(osd_name)
+            self._claim(osd_name, _abi.CEC_VENDOR_ID_NONE)
             self._wake_r, self._wake_w = os.pipe()  # non-inheritable (O_CLOEXEC) by default
             os.set_blocking(self._wake_w, False)
             self._poll = select.poll()
@@ -109,22 +111,55 @@ class Adapter:
         except OSError as exc:
             raise CECError(f"cec: {what}: {exc}") from exc
 
-    def _claim(self, osd_name: str) -> None:
+    def _claim(self, osd_name: str, vendor_id: int, *, keep_same: bool = True) -> None:
         # With no name the kernel feature-aborts <Give OSD Name>.
         name = _abi.truncate_osd_name(osd_name) or _abi.DEFAULT_OSD_NAME.encode()
-        self._osd_name = name.decode()
-        want = _abi.playback_log_addrs(name)
+        want = _abi.playback_log_addrs(name, vendor_id)
         cur = _abi.empty_log_addrs()
         self._ioctl_or_raise(_abi.CEC_ADAP_G_LOG_ADDRS, cur, "get log addrs")
-        if _abi.same_log_addrs_config(cur, want):
+        self._osd_name = name.decode()
+        if keep_same and _abi.same_log_addrs_config(cur, want):
             # Already set up this way (by an earlier run of this program, say):
             # keep the claimed address rather than dropping it and claiming again.
+            self._vendor_id = vendor_id
             return
         if _abi.parse_log_addrs(cur).num_log_addrs > 0:
             self._ioctl_or_raise(_abi.CEC_ADAP_S_LOG_ADDRS, _abi.empty_log_addrs(), "clear log addrs")
         # Non-blocking fd: the kernel claims the address in the background and
         # reports it with a state-change event.
         self._ioctl_or_raise(_abi.CEC_ADAP_S_LOG_ADDRS, want, "set log addrs")
+        self._vendor_id = vendor_id
+
+    def set_vendor_id(self, vendor_id: int) -> None:
+        """Re-claim the adapter's logical address with ``vendor_id``.
+
+        The kernel then broadcasts it with <Device Vendor ID> and answers
+        <Give Device Vendor ID> with it (see the ``VENDOR_*`` constants). The
+        address is dropped while the kernel claims it again, in the
+        background; state changes from :meth:`receive` report the result.
+        Setting the vendor ID the adapter already has does nothing. A
+        :class:`Device` calls this for ``match_tv_vendor``.
+
+        The kernel refuses a new configuration with EBUSY while it is still
+        claiming the last one (just after the cable is plugged in, say); that
+        is retried for up to a second. Raises :class:`CECError` if the claim
+        fails, and :class:`UnsupportedPlatformError` off Linux.
+        """
+        if not _SUPPORTED:
+            raise UnsupportedPlatformError("cec: only supported on Linux")
+        with self._claim_lock:
+            if vendor_id == self._vendor_id:
+                return
+            deadline = time.monotonic() + 1.0
+            while True:
+                try:
+                    self._claim(self._osd_name, vendor_id, keep_same=False)
+                    return
+                except CECError as exc:
+                    busy = isinstance(exc.__cause__, OSError) and exc.__cause__.errno == errno.EBUSY
+                    if not busy or time.monotonic() > deadline:
+                        raise
+                time.sleep(0.02)
 
     @property
     def osd_name(self) -> str:

@@ -86,6 +86,24 @@ def test_release_without_press_is_ignored(device: Fixture) -> None:
     assert rec.drain() == []
 
 
+def test_samsung_vendor_remote_buttons(device: Fixture) -> None:
+    # A Samsung TV sends Return as <Vendor Remote Button Down> 0x91 (seen on a
+    # 2020s Samsung 4K set, with the Go library), and sometimes no Up at all.
+    d, _, rec = device
+    rec.drain()
+    d.handle(frame(0x04, Opcode.VENDOR_REMOTE_BUTTON_DOWN, 0x91))
+    d.handle(frame(0x04, Opcode.VENDOR_REMOTE_BUTTON_UP))
+    d.handle(frame(0x04, Opcode.VENDOR_REMOTE_BUTTON_DOWN, 0x91))
+    d.handle(frame(0x04, Opcode.USER_CONTROL_PRESSED, 0x03))  # Left, no Up before it
+    assert rec.drain() == [
+        Event(EventKind.KEY, Key.BACK, pressed=True),
+        Event(EventKind.KEY, Key.BACK, pressed=False),
+        Event(EventKind.KEY, Key.BACK, pressed=True),
+        Event(EventKind.KEY, Key.BACK, pressed=False),
+        Event(EventKind.KEY, Key.LEFT, pressed=True),
+    ]
+
+
 def test_key_change_without_release_releases_previous(device: Fixture) -> None:
     d, _, rec = device
     rec.drain()
@@ -252,12 +270,14 @@ def test_wake_tv_on_connect() -> None:
     assert ft.take() == [], "sent while disconnected"
     d.handle(CONNECTED)
     sent = ft.take()
+    # The audio system and TV vendor queries, then One Touch Play.
     assert [m.opcode for m in sent] == [
         Opcode.GIVE_SYSTEM_AUDIO_MODE_STATUS,
+        Opcode.GIVE_DEVICE_VENDOR_ID,
         Opcode.IMAGE_VIEW_ON,
         Opcode.ACTIVE_SOURCE,
     ]
-    assert sent[2] == Msg.new(4, 15, Opcode.ACTIVE_SOURCE, 0x10, 0x00)
+    assert sent[3] == Msg.new(4, 15, Opcode.ACTIVE_SOURCE, 0x10, 0x00)
     assert [e.kind for e in rec.drain()] == [EventKind.CONNECTED, EventKind.ACTIVE_SOURCE]
     d.handle(State())
     assert rec.drain() == [Event(EventKind.DISCONNECTED)]
@@ -349,13 +369,15 @@ def test_audio_system_queried_on_each_connect() -> None:
     assert ft.take() == [], "sent while disconnected"
     query = Msg.new(LogicalAddr.PLAYBACK_1, LogicalAddr.AUDIO_SYSTEM, Opcode.GIVE_SYSTEM_AUDIO_MODE_STATUS)
     assert query.encode() == bytes([0x45, 0x7D])
+    # The TV vendor query follows (see test_vendor.py).
+    vendor_query = Msg.new(LogicalAddr.PLAYBACK_1, LogicalAddr.TV, Opcode.GIVE_DEVICE_VENDOR_ID)
     d.handle(CONNECTED)
-    assert ft.take() == [query]
+    assert ft.take() == [query, vendor_query]
     d.handle(CONNECTED)  # no change: no second query
     assert ft.take() == []
     d.handle(State())
     d.handle(CONNECTED)
-    assert ft.take() == [query], "asked again on reconnecting"
+    assert ft.take() == [query, vendor_query], "asked again on reconnecting"
 
 
 def test_disconnect_clears_audio_system(device: Fixture) -> None:
