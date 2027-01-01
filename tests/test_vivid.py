@@ -37,6 +37,7 @@ from dataclasses import dataclass
 import pytest
 
 from cec_playback import (
+    INVALID_PHYS_ADDR,
     AbortReason,
     Adapter,
     CECError,
@@ -51,9 +52,11 @@ from cec_playback import (
     PhysAddr,
     PowerStatus,
     State,
+    read_phys_addr,
 )
+from cec_playback import _abi as abi
 
-from .vivid_tv import TV, VIVID_CID_HDMI_IS_CONNECTED_TO_0, configure_playback, set_hdmi_connected_to
+from .vivid_tv import TV, VIVID_CID_HDMI_IS_CONNECTED_TO_0, configure_playback, ioctl, set_hdmi_connected_to
 
 TV_PATH = os.environ.get("CEC_TEST_TV", "")
 PLAYBACK_PATH = os.environ.get("CEC_TEST_PLAYBACK", "")
@@ -470,6 +473,40 @@ def test_volume_keys_go_to_the_audio_system(audio_system: TV) -> None:
         stop_playback(pb)
 
 
+# -- read_phys_addr ---------------------------------------------------------------
+
+
+def unconfigure(path: str) -> None:
+    """Drop the adapter's logical addresses, so a claim by read_phys_addr would show."""
+    fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+    try:
+        ioctl(fd, abi.CEC_ADAP_S_LOG_ADDRS, abi.empty_log_addrs())
+    finally:
+        os.close(fd)
+
+
+def log_addr_mask(path: str) -> int:
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        la = abi.empty_log_addrs()
+        ioctl(fd, abi.CEC_ADAP_G_LOG_ADDRS, la)
+        mask: int = abi.CEC_LOG_ADDRS.unpack(la)[1]  # struct cec_log_addrs.log_addr_mask
+        return mask
+    finally:
+        os.close(fd)
+
+
+def test_read_phys_addr_without_claiming() -> None:
+    ensure_plugged()
+    unconfigure(PLAYBACK_PATH)
+    assert log_addr_mask(PLAYBACK_PATH) == 0
+    assert read_phys_addr(TV_PATH) == PhysAddr(0x0000)
+    pa = read_phys_addr(PLAYBACK_PATH)
+    assert pa == PLAYBACK_PHYS
+    assert str(pa) == "1.0.0.0"
+    assert log_addr_mask(PLAYBACK_PATH) == 0  # nothing claimed
+
+
 # -- hotplug ----------------------------------------------------------------------
 
 
@@ -487,6 +524,16 @@ def test_hotplug_disconnects_and_reconnects(tv: TV, playback: Playback) -> None:
     # And the bus works again.
     tv.send(Opcode.GIVE_DEVICE_POWER_STATUS)
     tv.expect(from_me(Opcode.REPORT_POWER_STATUS, bytes([PowerStatus.ON])))
+
+
+@needs_hotplug
+def test_read_phys_addr_unplugged_is_invalid() -> None:
+    set_hdmi_connected_to(VIDEO_PATH, DISCONNECT_VALUE, CONNECTED_TO_CONTROL)
+    try:
+        assert read_phys_addr(PLAYBACK_PATH) == INVALID_PHYS_ADDR
+    finally:
+        ensure_plugged()
+    assert read_phys_addr(PLAYBACK_PATH) == PLAYBACK_PHYS
 
 
 @needs_hotplug

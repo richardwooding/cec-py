@@ -2,11 +2,25 @@
 
 from __future__ import annotations
 
+import errno
+import os
+import pathlib
 import sys
 
 import pytest
 
-from cec_playback import Adapter, LogicalAddr, Msg, Opcode, UnsupportedPlatformError
+from cec_playback import (
+    INVALID_PHYS_ADDR,
+    Adapter,
+    CECError,
+    LogicalAddr,
+    Msg,
+    Opcode,
+    PhysAddr,
+    UnsupportedPlatformError,
+    _adapter,
+    read_phys_addr,
+)
 from cec_playback import _abi as abi
 
 
@@ -144,3 +158,95 @@ def test_adapter_unsupported_off_linux() -> None:
 def test_adapter_missing_device_on_linux() -> None:
     with pytest.raises(FileNotFoundError):
         Adapter("/dev/cec-does-not-exist", "Test")
+
+
+@pytest.mark.skipif(sys.platform == "linux", reason="non-Linux behaviour")
+def test_read_phys_addr_unsupported_off_linux() -> None:
+    with pytest.raises(UnsupportedPlatformError):
+        read_phys_addr("/dev/cec0")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux behaviour")
+def test_read_phys_addr_missing_device_on_linux() -> None:
+    with pytest.raises(FileNotFoundError) as info:
+        read_phys_addr("/dev/cec-does-not-exist")
+    assert info.value.errno == errno.ENOENT
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux behaviour")
+def test_read_phys_addr_on_a_non_cec_device_wraps_the_ioctl_error() -> None:
+    with pytest.raises(CECError, match=r"^cec: read physical address: ") as info:
+        read_phys_addr("/dev/null")  # not a CEC device: the ioctl fails with ENOTTY
+    assert isinstance(info.value.__cause__, OSError)
+
+
+class _FakeIoctl:
+    """Stands in for the Linux ioctl, and records which fds were closed."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, result: int | OSError) -> None:
+        self.result = result
+        self.opened: list[int] = []
+        self.closed: list[int] = []
+        real_open, real_close = os.open, os.close
+        monkeypatch.setattr(_adapter, "_SUPPORTED", True)
+        monkeypatch.setattr(_adapter, "_ioctl", self.ioctl)
+
+        def fake_open(path: str, flags: int, *args: int) -> int:
+            self.flags = flags
+            fd = real_open(path, flags, *args)
+            self.opened.append(fd)
+            return fd
+
+        def fake_close(fd: int) -> None:
+            self.closed.append(fd)
+            real_close(fd)
+
+        monkeypatch.setattr(os, "open", fake_open)
+        monkeypatch.setattr(os, "close", fake_close)
+
+    def ioctl(self, fd: int, request: int, buf: bytearray) -> None:
+        assert request == abi.CEC_ADAP_G_PHYS_ADDR == 0x80026101
+        if isinstance(self.result, OSError):
+            raise self.result
+        buf[:] = abi.CEC_PHYS_ADDR.pack(self.result)
+
+
+@pytest.mark.parametrize("value", [0x0000, 0x1000, 0x2100, 0xFFFF])
+def test_read_phys_addr_reads_and_closes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, value: int
+) -> None:
+    dev = tmp_path / "cec9"
+    dev.touch()
+    fake = _FakeIoctl(monkeypatch, value)
+    pa = read_phys_addr(str(dev))
+    assert type(pa) is PhysAddr
+    assert pa == value
+    assert (pa == INVALID_PHYS_ADDR) == (value == 0xFFFF)
+    assert fake.flags & os.O_ACCMODE == os.O_RDONLY
+    assert fake.flags & os.O_NONBLOCK
+    assert fake.opened
+    assert fake.closed == fake.opened
+
+
+def test_read_phys_addr_wraps_ioctl_error_and_closes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    dev = tmp_path / "cec9"
+    dev.touch()
+    fake = _FakeIoctl(monkeypatch, OSError(errno.ENOTTY, "Inappropriate ioctl for device"))
+    with pytest.raises(CECError, match=r"^cec: read physical address: .*Inappropriate ioctl") as info:
+        read_phys_addr(str(dev))
+    assert isinstance(info.value.__cause__, OSError)
+    assert info.value.__cause__.errno == errno.ENOTTY
+    assert fake.opened
+    assert fake.closed == fake.opened
+
+
+def test_read_phys_addr_open_error_is_os_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    fake = _FakeIoctl(monkeypatch, 0x1000)
+    with pytest.raises(FileNotFoundError) as info:
+        read_phys_addr(str(tmp_path / "missing"))
+    assert info.value.errno == errno.ENOENT
+    assert fake.closed == []
